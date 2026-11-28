@@ -1,10 +1,7 @@
 # UnixWrap NextGen
 
-Run Apple-silicon macOS on an x86-64 PC, with Intel integrated graphics. UnixWrap NextGen is based on
-**Stambha 0.6.1 "AMD & Intel GPU experimental"**, itself a fork of
-[Stela](https://github.com/tylertms/Stela). It keeps the experimental build's
-Intel graphics port and adds a lower RAM minimum so 8 GB PCs with an
-integrated GPU can boot.
+Run Apple-silicon macOS on an x86-64 PC. UnixWrap NextGen is based on
+**Stambha (Stela)**.
 
 > [!WARNING]
 > Experimental and slow. Expect it to fail on hardware nobody has tried. If it
@@ -27,6 +24,8 @@ integrated GPU can boot.
 | Gen 12.7x | Meteor Lake | i915 |
 | Newer | Lunar Lake, Battlemage | xe |
 | Gen 8 and older | HD 4000, Haswell, Broadwell and older | **not supported** (ANV does not open them) |
+
+**For HD 4000, recommended using hao-runtime.**
 
 **Tested:** Intel UHD Graphics 630 (Coffee Lake, desktop), by the
 maintainer. Other Intel GPUs in the table use the same code path but have not
