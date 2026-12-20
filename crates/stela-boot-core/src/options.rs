@@ -39,6 +39,14 @@ pub const MAX_MEDIUM_READ_AHEAD: usize = 16;
 pub const VERIFY_ON_READ: &str = "--verify-on-read";
 pub const UPDATE_RESTORE: &str = mount_interface::UPDATE_RESTORE_OPTION;
 pub const EXTERNAL_DISKS: &str = "--external-disks";
+/// Tether a trusted iPhone's Personal Hotspot into the guest
+/// (`--iphone-tethering`). Every boot does by default now
+/// ([`System::apply_feature_defaults`]); the option is still taken, so a
+/// stick line that names it keeps starting.
+pub const IPHONE_TETHERING: &str = "--iphone-tethering";
+/// Leaves an iPhone's USB tethering interface unbound, where every boot
+/// binds it by default: the phone is then what it was before the driver.
+pub const NO_IPHONE_TETHERING: &str = "--no-iphone-tethering";
 pub const NATIVE_CORES: &str = "--native-cores";
 pub const GUEST_PES: &str = "--guest-pes";
 /// The board's code window in MiB (`--code-window MIB`), in place of the
@@ -57,6 +65,9 @@ pub const TIMER_DELAY_MICROS: core::ops::RangeInclusive<u64> = 100..=100_000;
 /// take the mode its EDID prefers.
 pub const DISPLAY_SIZE: &str = "--display-size";
 pub const MAINTENANCE_WRITE: &str = "--maintenance-write";
+/// The stick holds an undo journal for a macOS update in place
+/// (`stela_runtime::pc::undo_journal`), which a boot settles first.
+pub const UNDO_JOURNAL: &str = stela_loader::mount_interface::UNDO_JOURNAL_OPTION;
 /// Host kernels for AMX register operations (`--amx-native on|off|off:OPS`):
 /// on by default; off leaves every one to the reference model, `off:` and
 /// operations' mnemonics, comma separated, those ([`AmxModel`]).
@@ -135,6 +146,31 @@ pub const WIFI_PREFER: &str = "--wifi-prefer";
 pub const USB4_APPROVE: &str = "--usb4-approve";
 pub const BLUETOOTH_TRACE: &str = "--bluetooth-trace";
 pub const BLUETOOTH_LEND: &str = "--bluetooth-lend";
+/// Presents the guest Apple's PCIe root complex with the BCM4387 Wi-Fi
+/// function on port 0, so macOS's own Wi-Fi drivers bind, whatever the
+/// guest network's adapter ([`Options::wifi_native`]). A boot whose guest
+/// network's adapter is Wi-Fi presents it by default ([`crate::wifi_native`]).
+pub const WIFI_NATIVE: &str = "--wifi-native";
+/// Keeps macOS's own Wi-Fi hardware off, where the default would present it
+/// ([`Options::no_wifi_native`]): the guest's network is the USB Ethernet
+/// bridge alone, as before native Wi-Fi.
+pub const NO_WIFI_NATIVE: &str = "--no-wifi-native";
+/// Presents the guest Apple's PCIe root complex with a neutral function on
+/// port 0, which no driver claims ([`Options::wifi_native_port`]).
+pub const WIFI_NATIVE_PORT: &str = "--wifi-native-port";
+/// Cables a USB Audio Class 2.0 speaker to the guest's native hub and plays
+/// what macOS sends it on the host's speakers when a host output started
+/// ([`crate::guest_audio`]).
+pub const AUDIO: &str = "--audio";
+/// Leaves the guest without the speaker a boot with `--input` gets by
+/// default ([`System::apply_feature_defaults`]).
+pub const NO_AUDIO: &str = "--no-audio";
+/// Leaves the guest with the model of Apple's Bluetooth module alone, where
+/// a boot with `--input` lends it the host's controller by default.
+pub const NO_BLUETOOTH_LEND: &str = "--no-bluetooth-lend";
+/// Keeps every Intel Wi-Fi card but the AX211 at 8086:51f1 on the path it
+/// had, where every boot takes PR #48's bring-up on each CNVi function.
+pub const NO_INTEL_WIFI_WIDE: &str = "--no-intel-wifi-wide";
 /// The ESP file `--wifi` reads its key from without `--wifi-key`.
 pub const DEFAULT_WIFI_KEY: &str = "\\EFI\\stela\\wifi.key";
 /// The saved networks a boot with `--wifi` also joins when its network is
@@ -341,9 +377,10 @@ impl AsusMode {
 /// (`--gpu-aspm off|firmware`): `off` turns ASPM L0s and L1 and every L1 PM
 /// Substate off at both ends of the link at the GPU's claim, as Linux's
 /// `pcie_aspm.policy=performance` does, a test for GPUs that drop off the
-/// bus while the firmware left L1 on. A hand-written opt-in setup never
+/// bus while the firmware left L1 on. A hand-written option setup never
 /// writes, so the options revision stays 13; without it the link keeps
-/// what the firmware set.
+/// what the firmware set, except on the PCs [`GpuAspm::off_by_default`]
+/// names, where `firmware` keeps it.
 pub const GPU_ASPM: &str = "--gpu-aspm";
 
 /// Keeps a GPU without multisampled storage images (Intel's, under ANV)
@@ -385,6 +422,26 @@ pub enum GpuAspm {
 }
 
 impl GpuAspm {
+    /// The PCs whose GPU drops off the bus with its link's L1 on, by the
+    /// SMBIOS system vendor and product name, and what they are called.
+    ///
+    /// LENOVO 82QQ (stambha issue #120, Ryzen 7 5800H and RTX 3050 Mobile):
+    /// three boots with L1 on lost the GPU after 7 to 17 minutes; the two
+    /// with it off ran 15 and 10 minutes, to a restart macOS asked for.
+    const OFF: [(&'static [u8], &'static [u8], &'static str); 1] =
+        [(b"LENOVO", b"82QQ", "Lenovo Yoga Slim 7 Pro 16ACH6")];
+
+    /// The name of the PC with this SMBIOS system `vendor` and `product`
+    /// when its GPU links go without power management unasked.
+    pub fn off_by_default(vendor: &[u8], product: &[u8]) -> Option<&'static str> {
+        use crate::host_identity::smbios_text;
+        let (vendor, product) = (smbios_text(vendor)?, smbios_text(product)?);
+        Self::OFF
+            .iter()
+            .find(|pc| pc.0 == vendor && pc.1 == product)
+            .map(|pc| pc.2)
+    }
+
     const NAMES: [(&'static str, Self); 2] = [("firmware", Self::Firmware), ("off", Self::Off)];
 
     pub fn parse(value: &str) -> Result<Self, Error> {
@@ -406,10 +463,15 @@ impl GpuAspm {
 
 /// Runs the host's ACPI in hardware mode (`--acpi-hardware`): the SCI,
 /// fixed events and GPEs, the embedded controller's queries and the
-/// notifications they send ([`crate::acpi_hardware`]). A hand-written
-/// opt-in setup never writes, so the options revision stays 13, and a
-/// laptop does not take it unasked until it is proven on hardware.
+/// notifications they send ([`crate::acpi_hardware`]). Setup never writes
+/// it, so the options revision stays 13; a laptop by its FADT's profile
+/// runs the mode without it ([`crate::acpi_hardware::decide`]), and this
+/// asks for it on any other PC.
 pub const ACPI_HARDWARE: &str = "--acpi-hardware";
+/// Keeps ACPI hardware mode off (`--no-acpi-hardware`), where a laptop runs
+/// it by default; it wins over `--acpi-hardware`. Hand-written, so the
+/// options revision stays 13.
+pub const NO_ACPI_HARDWARE: &str = "--no-acpi-hardware";
 
 /// One host processor beyond the guest's PEs for the host's own work
 /// (`--host-core on|off`, [`crate::host_core`]): the service turns and the
@@ -440,6 +502,14 @@ pub const TLBI_KEEP: &str = "--tlbi-keep";
 /// never writes, so the options revision stays 13.
 pub const I915_GUC: &str = "--i915-guc";
 
+/// Which Linux driver drives an Intel GPU both i915 and xe take
+/// (`--intel-gpu-driver auto|i915|xe`, auto unless given): `xe` has xe drive
+/// a Tiger Lake to Meteor Lake or DG2 GPU in place of i915, an experiment
+/// upstream Linux allows only by force probe ([`crate::intel_driver`]). A
+/// hand-written opt-in for testing that setup never writes, so the options
+/// revision stays 13.
+pub const INTEL_GPU_DRIVER: &str = "--intel-gpu-driver";
+
 /// With `--tlbi-keep on`, also walk every entry verification keeps in full
 /// and drop it, counted as a mismatch, where the walk differs
 /// (`--tlbi-verify-check`): a debug safety mode, hand-written like
@@ -453,6 +523,15 @@ pub const TLBI_VERIFY_CHECK: &str = "--tlbi-verify-check";
 /// hand-written opt-in setup never writes, so the options revision stays
 /// 13; it stays off by default until a boot has proven it.
 pub const SHARE_ALIASES: &str = "--share-aliases";
+
+/// The most pages a TLBI of everything leaves to walk again for each
+/// forgotten context's key (`--refill-cap N`, 0 to [`REFILL_CAP_PAGES`],
+/// 2,048 unless given; 0 refills nothing): an A/B setting for the
+/// engine's refill after the guest's whole TLB flushes. A hand-written
+/// opt-in setup never writes, so the options revision stays 13.
+pub const REFILL_CAP: &str = "--refill-cap";
+/// [`REFILL_CAP`]'s bound: the engine's fill log.
+pub const REFILL_CAP_PAGES: usize = 8192;
 
 /// A read-only bring-up boot (`--core-trial`): runs a prepared `--bundle`
 /// from the USB on an explicit `--native-cores` count, its disks backed by
@@ -485,12 +564,13 @@ pub const TIER2_CHECK: &str = "--tier2-check";
 pub const PACK_PRELOAD: &str = "--pack-preload";
 
 /// Shows the guest's pointer where the host's is, at the display's rate
-/// (`--host-cursor on|off`, off unless given): a mouse's motion is
+/// (`--host-cursor on|off`, on unless off is given): a mouse's motion is
 /// accelerated on the host into the guest's absolute pointer, and the
 /// display moves the pointer's layer at each vblank, whatever macOS's own
-/// frame rate (`stela_soc::dcp::host_cursor`). Not with `--trackpad`,
-/// whose touch frames move the guest's pointer itself. A hand-written
-/// opt-in setup never writes, so the options revision stays 13.
+/// frame rate (`stela_soc::dcp::host_cursor`). With `--trackpad`, one
+/// finger alone on the touchpad moves the host's pointer the same way, and
+/// two or more reach the guest's trackpad. A hand-written opt-in setup
+/// never writes, so the options revision stays 13.
 pub const HOST_CURSOR: &str = "--host-cursor";
 
 /// Cables an emulated Magic Trackpad 2 fed by the host's precision
@@ -738,9 +818,15 @@ pub struct System {
     pub verify_on_read: bool,
     /// Restore with the inventory's Update identity (`--update-restore`).
     pub update_restore: bool,
+    /// The stick's data partition that holds an undo journal
+    /// ([`UNDO_JOURNAL`]), by its unique GUID: the boot settles the journal
+    /// before it reads the Mac's disk, and an update restore runs under it.
+    pub undo_journal: Option<Guid>,
     /// Use restored's development-board policy to keep and report FDR
-    /// failures while allowing the erase restore to continue
-    /// (`--development-restore`), a degraded mode.
+    /// failures while allowing the restore to continue
+    /// (`--development-restore`), a degraded mode. An update needs it too
+    /// when the disk's system was installed so ([`Self::development_board`]):
+    /// its tickets are the development board's.
     pub development_restore: bool,
     /// The disk's system was installed by a development restore, so it boots
     /// as the same development board; set from its bundle, not a flag.
@@ -768,6 +854,27 @@ pub struct System {
     /// when the host's fails or stalls (`--bluetooth-lend`). Without it the
     /// guest gets the model alone.
     pub bluetooth_lend: bool,
+    /// Present the guest J473AP's PCIe root complex (`apcie,t8112`) with
+    /// port 0 and the modeled BCM4387 Wi-Fi function behind it whatever the
+    /// guest network's adapter (`--wifi-native`). Without it the chip is
+    /// presented where the adapter is Wi-Fi ([`crate::wifi_native::choose`]).
+    pub wifi_native: bool,
+    /// Present the root complex and port 0 with a neutral function instead
+    /// (`--wifi-native-port`), to prove the controller alone.
+    pub wifi_native_port: bool,
+    /// Never present the chip or the root complex (`--no-wifi-native`),
+    /// whatever the other options say.
+    pub no_wifi_native: bool,
+    /// Give the guest a USB speaker on the native hub's last port and hand
+    /// its sound to the host's audio output (`--audio`, [`AUDIO`]). Without
+    /// it the guest's USB devices are exactly as they were.
+    pub audio: bool,
+    /// Keep the speaker off where a boot with `--input` gets it by
+    /// default ([`NO_AUDIO`]).
+    pub no_audio: bool,
+    /// Keep the host's Bluetooth controller from the guest where a boot
+    /// with `--input` lends it by default ([`NO_BLUETOOTH_LEND`]).
+    pub no_bluetooth_lend: bool,
     /// Explicit native executors and guest PEs (`--native-cores N`), one per
     /// logical processor; SMT siblings count after every physical core.
     pub native_cores: Option<usize>,
@@ -826,8 +933,11 @@ pub struct System {
     /// tell. A laptop takes it unasked, as it takes `--battery` and
     /// `--lid method` ([`crate::laptop`]).
     pub brightness_keys: bool,
-    /// Run the host's ACPI in hardware mode ([`ACPI_HARDWARE`]).
+    /// Run the host's ACPI in hardware mode ([`ACPI_HARDWARE`]). The boot
+    /// sets it for a laptop too ([`crate::acpi_hardware::decide`]).
     pub acpi_hardware: bool,
+    /// Keep hardware mode off ([`NO_ACPI_HARDWARE`]).
+    pub no_acpi_hardware: bool,
     /// [`HOST_CORE`]'s value, unset where the line has none
     /// ([`Self::host_core`]).
     pub host_core: Option<bool>,
@@ -839,12 +949,18 @@ pub struct System {
     /// [`I915_GUC`]'s value, unset where the line has none
     /// ([`Self::i915_guc`]).
     pub i915_guc: Option<crate::intel_guc::Setting>,
+    /// [`INTEL_GPU_DRIVER`]'s value, unset where the line has none
+    /// ([`Self::intel_gpu_driver`]).
+    pub intel_gpu_driver: Option<crate::intel_driver::Choice>,
     /// Walk every entry a kept context's verification keeps in full as
     /// well ([`TLBI_VERIFY_CHECK`]).
     pub tlbi_verify_check: bool,
     /// [`SHARE_ALIASES`]'s value, unset where the line has none
     /// ([`Self::share_aliases`]).
     pub share_aliases: Option<bool>,
+    /// [`REFILL_CAP`]'s pages, unset where the line has none
+    /// ([`Self::refill_cap`]).
+    pub refill_cap: Option<usize>,
     /// A read-only bring-up boot ([`CORE_TRIAL`]).
     pub core_trial: bool,
     /// Run tier 2 ([`TIER2`]): `Some(true)` for `on`, `Some(false)` for
@@ -884,11 +1000,25 @@ pub struct System {
     /// package budget to the integrated GPU
     /// ([`crate::host_performance::INTEL_BALANCED`]).
     pub cpu_balanced: bool,
+    /// Hold Intel cores at their highest level (`--no-cpu-balanced`) where
+    /// a low-power laptop drawing on its integrated GPU takes the balanced
+    /// request by default ([`crate::cpu_balance::decide`]); it wins over
+    /// `--cpu-balanced`.
+    pub no_cpu_balanced: bool,
     /// Let the brightness keys drive the GPU's own Linux backlight
     /// (`BACKLIGHT_RAW`, such as amdgpu's for an OLED panel) instead of
-    /// ACPI's `_BCM`, raising a dark one at the display's start
+    /// ACPI's `_BCM` wherever it has one, nouveau's too, where without it
+    /// Linux's choice decides ([`crate::panel_backlight::choose`])
     /// (`--panel-backlight`, [`crate::panel_backlight::NATIVE`]).
     pub panel_backlight: bool,
+    /// Take PR #48's Intel Wi-Fi bring-up (the AX211 at 8086:51f1's) on
+    /// every integrated CNVi function, as AX201 and BE201
+    /// (`--intel-wifi-wide`, `stela_driver_net`'s `identity::WIDE`). Off
+    /// unless given: every other Intel card keeps the path it had.
+    pub intel_wifi_wide: bool,
+    /// Keep the wide bring-up off ([`NO_INTEL_WIFI_WIDE`]), where every
+    /// boot takes it by default ([`System::apply_feature_defaults`]).
+    pub no_intel_wifi_wide: bool,
     /// The machine's ECID for a bundle built from the Preboot volume
     /// (`--ecid HEX`, nonzero).
     pub ecid: Option<u64>,
@@ -913,6 +1043,14 @@ pub struct System {
     /// Give the guest a USB Ethernet adapter bridged to a host network
     /// adapter of its own (`--guest-network`).
     pub guest_network: bool,
+    /// Bind a trusted iPhone's USB tethering interface, whose Personal
+    /// Hotspot can then be the guest's network (`--iphone-tethering`). A
+    /// parsed line keeps what it says; the boot turns it on unless
+    /// `--no-iphone-tethering` ([`System::apply_feature_defaults`]).
+    pub iphone_tethering: bool,
+    /// Keep an iPhone's tethering interface unbound, its vendor interface
+    /// reported unused as before the driver ([`NO_IPHONE_TETHERING`]).
+    pub no_iphone_tethering: bool,
     /// Give the guest's SMC a battery and AC adapter: the host's
     /// (`--battery`) or a synthetic one (`--test-battery PERCENT,STATE`).
     /// Without either the SMC answers as the Mac mini's.
@@ -992,6 +1130,7 @@ impl Default for System {
             medium_read_ahead: None,
             verify_on_read: false,
             update_restore: false,
+            undo_journal: None,
             development_restore: false,
             development_board: false,
             survey: false,
@@ -1000,6 +1139,12 @@ impl Default for System {
             trackpad: None,
             bluetooth_trace: false,
             bluetooth_lend: false,
+            wifi_native: false,
+            wifi_native_port: false,
+            no_wifi_native: false,
+            audio: false,
+            no_audio: false,
+            no_bluetooth_lend: false,
             native_cores: None,
             guest_pes: None,
             code_window: None,
@@ -1016,12 +1161,15 @@ impl Default for System {
             lid_sleep: false,
             brightness_keys: false,
             acpi_hardware: false,
+            no_acpi_hardware: false,
             host_core: None,
             keep_running_on_panic: false,
             tlbi_keep: None,
             i915_guc: None,
+            intel_gpu_driver: None,
             tlbi_verify_check: false,
             share_aliases: None,
+            refill_cap: None,
             core_trial: false,
             tier2: None,
             tier2_check: false,
@@ -1035,7 +1183,10 @@ impl Default for System {
             hle: false,
             hle_off: Vec::new(),
             cpu_balanced: false,
+            no_cpu_balanced: false,
             panel_backlight: false,
+            intel_wifi_wide: false,
+            no_intel_wifi_wide: false,
             ecid: None,
             network_check: None,
             audio_check: None,
@@ -1045,6 +1196,8 @@ impl Default for System {
             usb4_approved: Vec::new(),
             external_disks: false,
             guest_network: false,
+            iphone_tethering: false,
+            no_iphone_tethering: false,
             battery: None,
             ssid: None,
             wifi_key: None,
@@ -1258,10 +1411,19 @@ impl System {
         self.share_aliases.unwrap_or(false)
     }
 
-    /// The GPU links' power management: `--gpu-aspm`, else
-    /// [`GpuAspm::Firmware`].
-    pub fn gpu_aspm(&self) -> GpuAspm {
-        self.gpu_aspm.unwrap_or_default()
+    /// The pages a TLBI of everything leaves to walk again a key
+    /// ([`REFILL_CAP`]), where the line sets them.
+    pub fn refill_cap(&self) -> Option<usize> {
+        self.refill_cap
+    }
+
+    /// The GPU links' power management: `--gpu-aspm`, else off on a PC
+    /// [`GpuAspm::off_by_default`] named, else [`GpuAspm::Firmware`].
+    pub fn gpu_aspm(&self, off_by_default: Option<&str>) -> GpuAspm {
+        self.gpu_aspm.unwrap_or(match off_by_default {
+            Some(_) => GpuAspm::Off,
+            None => GpuAspm::Firmware,
+        })
     }
 
     /// Whether the translation pack is preloaded in the background: only
@@ -1273,17 +1435,57 @@ impl System {
         self.pack_preload == Some(true)
     }
 
-    /// Whether the pointer is shown at the host's position: only with
-    /// `--host-cursor on`. Off by default until a boot on hardware has
-    /// confirmed the guest's absolute pointer lands where the host shows
-    /// it.
+    /// Sound and the lent Bluetooth controller are on for every boot with
+    /// the native keyboard and pointer (`--input`), so every tester runs
+    /// them, unless `--no-audio` or `--no-bluetooth-lend` turns one off.
+    /// Each falls back by itself: the speaker is dropped when the hub has no
+    /// port left and plays nowhere without a host output, and the model of
+    /// Apple's module answers everything once the host's controller fails.
+    /// The boot applies this once, after parsing; a parsed line keeps what
+    /// it says, so lines round-trip unchanged.
+    pub fn apply_feature_defaults(&mut self) {
+        if self.input {
+            self.audio |= !self.no_audio;
+            self.bluetooth_lend |= !self.no_bluetooth_lend;
+        }
+        // Wi-Fi is the host's, so the wide Intel bring-up needs no hub: a
+        // CNVi chip whose start fails or stalls is given up within its own
+        // start budget, leaving that PC without Wi-Fi as it was before.
+        self.intel_wifi_wide = !self.no_intel_wifi_wide;
+        if self.no_audio {
+            self.audio = false;
+        }
+        if self.no_bluetooth_lend {
+            self.bluetooth_lend = false;
+        }
+        // A laptop's hardware mode follows the FADT, which the boot reads
+        // later (`acpi_hardware::decide`); the off switch wins here already.
+        if self.no_acpi_hardware {
+            self.acpi_hardware = false;
+        }
+        // An iPhone's USB tethering is on for every boot (experimental): a
+        // phone with Personal Hotspot on is used like a USB Ethernet port,
+        // and one plugged in only to charge is left without a link.
+        // `--iphone-tethering`, which turned it on before, is still taken.
+        self.iphone_tethering = !self.no_iphone_tethering;
+    }
+
+    /// Whether the pointer is shown at the host's position: on unless
+    /// `--host-cursor off`, so a boot on hardware tries it with no edit of
+    /// the line; `--host-cursor off` gives the guest's own pointer back.
     pub fn host_cursor(&self) -> bool {
-        self.host_cursor == Some(true)
+        self.host_cursor.unwrap_or(true)
     }
 
     /// Whether i915 may start an Intel GPU's GuC: `--i915-guc`, else auto.
     pub fn i915_guc(&self) -> crate::intel_guc::Setting {
         self.i915_guc.unwrap_or_default()
+    }
+
+    /// Which driver drives an Intel GPU both take: `--intel-gpu-driver`,
+    /// else auto.
+    pub fn intel_gpu_driver(&self) -> crate::intel_driver::Choice {
+        self.intel_gpu_driver.unwrap_or_default()
     }
 
     /// Whether tier 2 runs: `--tier2 on`, or `--tier2-check`.
@@ -1604,6 +1806,7 @@ impl fmt::Display for System {
         line.value(MEDIUM_READ_AHEAD, self.medium_read_ahead)?;
         line.flag(VERIFY_ON_READ, self.verify_on_read)?;
         line.flag(UPDATE_RESTORE, self.update_restore)?;
+        line.value(UNDO_JOURNAL, self.undo_journal)?;
         line.flag("--development-restore", self.development_restore)?;
         for serial in &self.usb_storage {
             line.value("--usb-storage", Some(serial))?;
@@ -1613,6 +1816,8 @@ impl fmt::Display for System {
         }
         line.flag(EXTERNAL_DISKS, self.external_disks)?;
         line.flag("--guest-network", self.guest_network)?;
+        line.flag(IPHONE_TETHERING, self.iphone_tethering)?;
+        line.flag(NO_IPHONE_TETHERING, self.no_iphone_tethering)?;
         line.flag(BATTERY, self.battery == Some(Battery::Host))?;
         line.value(
             TEST_BATTERY,
@@ -1637,6 +1842,12 @@ impl fmt::Display for System {
         line.value(TRACKPAD, self.trackpad.map(GuestTrackpad::name))?;
         line.flag(BLUETOOTH_LEND, self.bluetooth_lend)?;
         line.flag(BLUETOOTH_TRACE, self.bluetooth_trace)?;
+        line.flag(WIFI_NATIVE, self.wifi_native)?;
+        line.flag(WIFI_NATIVE_PORT, self.wifi_native_port)?;
+        line.flag(NO_WIFI_NATIVE, self.no_wifi_native)?;
+        line.flag(AUDIO, self.audio)?;
+        line.flag(NO_AUDIO, self.no_audio)?;
+        line.flag(NO_BLUETOOTH_LEND, self.no_bluetooth_lend)?;
         line.flag("--idle-skip", self.idle_skip)?;
         line.flag("--survey", self.survey)?;
         line.flag("--sep-observe", self.sep_observe)?;
@@ -1662,6 +1873,7 @@ impl fmt::Display for System {
         line.flag("--lid-sleep", self.lid_sleep)?;
         line.flag("--brightness-keys", self.brightness_keys)?;
         line.flag(ACPI_HARDWARE, self.acpi_hardware)?;
+        line.flag(NO_ACPI_HARDWARE, self.no_acpi_hardware)?;
         line.value(
             HOST_CORE,
             self.host_core.map(|on| if on { "on" } else { "off" }),
@@ -1677,6 +1889,11 @@ impl fmt::Display for System {
             self.share_aliases.map(|on| if on { "on" } else { "off" }),
         )?;
         line.value(I915_GUC, self.i915_guc.map(crate::intel_guc::Setting::name))?;
+        line.value(
+            INTEL_GPU_DRIVER,
+            self.intel_gpu_driver.map(crate::intel_driver::Choice::name),
+        )?;
+        line.value(REFILL_CAP, self.refill_cap)?;
         line.flag(CORE_TRIAL, self.core_trial)?;
         line.value(TIER2, self.tier2.map(|on| if on { "on" } else { "off" }))?;
         line.flag(TIER2_CHECK, self.tier2_check)?;
@@ -1702,7 +1919,10 @@ impl fmt::Display for System {
             (!self.hle_off.is_empty()).then(|| Routines(&self.hle_off)),
         )?;
         line.flag("--cpu-balanced", self.cpu_balanced)?;
+        line.flag("--no-cpu-balanced", self.no_cpu_balanced)?;
         line.flag("--panel-backlight", self.panel_backlight)?;
+        line.flag("--intel-wifi-wide", self.intel_wifi_wide)?;
+        line.flag(NO_INTEL_WIFI_WIDE, self.no_intel_wifi_wide)?;
         line.flag("--monitor-trace", self.monitor_trace)?;
         line.flag("--display-trace", self.display_trace)?;
         line.value("--network-check", self.network_check.as_deref())?;

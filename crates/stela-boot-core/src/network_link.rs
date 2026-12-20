@@ -25,14 +25,24 @@ use stela_runtime::net::{NetError, stack::DHCP_WAIT_US};
 const HIDDEN: &str = "<ssid>";
 
 /// Which of the host's adapters macOS's network takes, given each one's
-/// `carriers` now and whether it is `wireless`, in probe order: the first
-/// with carrier; else, when a Wi-Fi network is configured (`--wifi`), the
-/// first Wi-Fi adapter, whose keeper joins that network once the guest
-/// owns it; else the first. A Wi-Fi adapter has no carrier before its
-/// keeper runs, so on a laptop whose Ethernet port precedes its Wi-Fi and
-/// has no cable, the first adapter was always the empty port and macOS
-/// had no network although Wi-Fi was configured.
-pub fn guest_adapter(carriers: &[bool], wireless: &[bool], wifi_configured: bool) -> usize {
+/// `carriers` now, whether it is `wireless` and whether it is an attached
+/// iPhone, in probe order: the first with carrier; else, when a Wi-Fi
+/// network is configured (`--wifi`) or macOS's own Wi-Fi menu is to choose
+/// one, the first Wi-Fi adapter, whose keeper joins that network once the
+/// guest owns it; else the first iPhone that has opened its tethering link
+/// (`UsbIphone::opened`; the caller leaves out one only charging), whose
+/// carrier is down until its first carrier answer: the guest's link comes
+/// up when the phone's does, without reselecting another adapter; else
+/// the first. A Wi-Fi adapter has no carrier before its keeper runs, so on a
+/// laptop whose Ethernet port precedes its Wi-Fi and has no cable, the first
+/// adapter was always the empty port and macOS had no network although Wi-Fi
+/// was configured.
+pub fn guest_adapter(
+    carriers: &[bool],
+    wireless: &[bool],
+    iphone: &[bool],
+    wifi_configured: bool,
+) -> usize {
     carriers
         .iter()
         .position(|&carrier| carrier)
@@ -41,6 +51,7 @@ pub fn guest_adapter(carriers: &[bool], wireless: &[bool], wifi_configured: bool
                 .then(|| wireless.iter().position(|&wireless| wireless))
                 .flatten()
         })
+        .or_else(|| iphone.iter().position(|&iphone| iphone))
         .unwrap_or(0)
 }
 
@@ -89,6 +100,41 @@ pub fn guest_switch(
         .position(|&since| steady(since, now_ms, SPARE_STEADY_MS))
 }
 
+/// How long the choice of macOS's adapter waits for a wired link while no
+/// network is configured ([`wired_wait`]): a PHY's negotiation takes up to
+/// about 3 s from its adapter's start.
+pub const WIRED_WAIT_MS: u64 = 4_000;
+
+/// Whether the choice of macOS's adapter waits for a wired link: no adapter
+/// has `carriers` yet, the Wi-Fi chip has no network of its own to join, so
+/// a cable is to win, and a wired adapter is there that cannot take over
+/// later ([`guest_switch`]) because its driver does not write the guest's
+/// station address (`adopts`), or an Intel PCH port, which is waited for
+/// although it can.
+pub fn wired_wait(carriers: &[bool], wireless: &[bool], adopts: &[bool]) -> bool {
+    !carriers.contains(&true)
+        && wireless.contains(&true)
+        && wireless
+            .iter()
+            .zip(adopts)
+            .any(|(&wireless, &adopts)| !wireless && !adopts)
+}
+
+/// Which spare macOS's network goes back to with no link anywhere: from a
+/// wired adapter down for [`SWITCH_AFTER_MS`], the Wi-Fi chip it came from
+/// (`wireless_spares`), which macOS's own Wi-Fi menu then scans and joins
+/// with. Left on the port, every join after a cable was pulled was refused.
+pub fn wifi_home(
+    now_ms: u64,
+    down_since_ms: Option<u64>,
+    wireless: bool,
+    wireless_spares: &[bool],
+) -> Option<usize> {
+    (!wireless && steady(down_since_ms, now_ms, SWITCH_AFTER_MS))
+        .then(|| wireless_spares.iter().position(|&wireless| wireless))
+        .flatten()
+}
+
 /// [`guest_adapter`] among the adapters whose station address is `usable`,
 /// in the same order; none when no adapter has one. The guest's USB
 /// Ethernet adapter takes its host adapter's address, so an Intel Wi-Fi
@@ -98,6 +144,7 @@ pub fn guest_switch(
 pub fn usable_guest_adapter(
     carriers: &[bool],
     wireless: &[bool],
+    iphone: &[bool],
     usable: &[bool],
     wifi_configured: bool,
 ) -> Option<usize> {
@@ -112,7 +159,14 @@ pub fn usable_guest_adapter(
             .map(|&index| of.get(index).copied().unwrap_or(false))
             .collect()
     };
-    Some(kept[guest_adapter(&pick(carriers), &pick(wireless), wifi_configured)])
+    Some(
+        kept[guest_adapter(
+            &pick(carriers),
+            &pick(wireless),
+            &pick(iphone),
+            wifi_configured,
+        )],
+    )
 }
 
 /// `text` with the network's name `ssid` written `<ssid>` wherever it

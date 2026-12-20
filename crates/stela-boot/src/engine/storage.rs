@@ -1112,6 +1112,8 @@ struct Observer {
     told_unrecorded: bool,
     skips: device_starts::Skips,
     needs: device_starts::Needed,
+    /// `--audio`: HD Audio controllers are bound for the guest's sound.
+    audio: bool,
 }
 
 /// Why a skipped function is not driven, in the boot's account.
@@ -1125,6 +1127,7 @@ impl Observer {
         root: u64,
         skips: device_starts::Skips,
         needs: device_starts::Needed,
+        audio: bool,
     ) -> Self {
         Self {
             first: boot_disk
@@ -1136,6 +1139,7 @@ impl Observer {
             told_unrecorded: false,
             skips,
             needs,
+            audio,
         }
     }
 
@@ -1154,6 +1158,9 @@ impl Observer {
 }
 
 impl stela_drivers::probe::Observer for Observer {
+    fn host_audio(&self) -> bool {
+        self.audio
+    }
     fn first(&self) -> Option<Address> {
         self.first.filter(|_| self.log.is_some())
     }
@@ -1189,6 +1196,10 @@ impl stela_drivers::probe::Observer for Observer {
         &mut self,
         identity: &stela_drivers::bus::pci::Identity,
     ) -> stela_drivers::probe::Start {
+        // Each device's start has the step watchdog's whole time: without
+        // this the starts of one pass shared it, and a disk that took its
+        // time after others that did froze the boot.
+        super::step_watchdog::progress();
         let function = device_starts::Function::from(identity);
         let is_first = self.first == Some(function.address);
         if !self.resumed && !is_first && !core::mem::replace(&mut self.told_unrecorded, true) {
@@ -1216,6 +1227,19 @@ impl stela_drivers::probe::Observer for Observer {
             device_starts::Decision::Start => {}
         }
         output::arguments(format_args!("{}\n", function.line(device_starts::START)));
+        // What `--intel-wifi-wide` does to an Intel Wi-Fi function, so a
+        // tester's log shows the option reached it.
+        if identity.vendor == 0x8086
+            && let Some(note) = stela_drivers::net::wifi::intel::identity::wide_note(
+                identity.device,
+                stela_drivers::net::wifi::intel::identity::wide(),
+            )
+        {
+            output::arguments(format_args!(
+                "WIFI intel {:04x}:{:04x} wide bring-up (--intel-wifi-wide): {note}\n",
+                identity.vendor, identity.device
+            ));
+        }
         self.store();
         stela_drivers::probe::Start::Run
     }
@@ -1783,10 +1807,17 @@ pub struct Selection<'a> {
     pub log: Option<Guid>,
     /// Required host-owned durable FDR file volume, when explicitly staged.
     pub fdr: Option<Guid>,
+    /// The stick's data partition that holds an update's undo journal
+    /// (`--undo-journal`).
+    pub journal: Option<Guid>,
     /// Whole USB disks for the guest, by serial number.
     pub usb_disks: &'a [String],
     /// The Wi-Fi network to join; without one a Wi-Fi adapter stays down.
     pub wifi: Option<&'a stela_drivers::net::wifi::network::Network>,
+    /// Bind a trusted iPhone's USB tethering interface
+    /// (`--iphone-tethering`), whose Personal Hotspot can be the guest's
+    /// network.
+    pub iphone_tethering: bool,
     /// With `--external-disks`, the guest hub's free ports, which every disk
     /// left over fills in probe order.
     pub external: Option<usize>,
@@ -1798,6 +1829,9 @@ pub struct Selection<'a> {
     pub device_skips: device_starts::Skips,
     /// The controllers of the disks this boot cannot continue without.
     pub device_needs: device_starts::Needed,
+    /// `--audio`: the HD Audio controllers are bound and one analog output
+    /// started for the guest's sound (`super::audio`).
+    pub audio: bool,
 }
 
 /// Open the explicitly selected partitions in the loader's identity root
@@ -1829,12 +1863,15 @@ pub unsafe fn open(
         store,
         log,
         fdr,
+        journal,
         usb_disks,
         wifi,
+        iphone_tethering,
         external,
         boot_disk,
         device_skips,
         device_needs,
+        audio,
     } = *selection;
     if let Some(serial) = usb_disks
         .iter()
@@ -1857,7 +1894,7 @@ pub unsafe fn open(
     };
     let firmware =
         super::firmware_requests::Requests::new(stela_drivers::probe::handoff_provider(handoff));
-    let mut observer = Observer::new(boot_disk, log, root, device_skips, device_needs);
+    let mut observer = Observer::new(boot_disk, log, root, device_skips, device_needs, audio);
     STARTING_GS.store(this_gs(), Ordering::Release);
     // SAFETY: the loader mapped these ranges uncached and identity-mapped;
     // the observer drives only the log partition its first device brought,
@@ -1869,7 +1906,10 @@ pub unsafe fn open(
             &mut dma,
             firmware,
             services,
-            wifi,
+            stela_drivers::probe::NetworkOptions {
+                wifi,
+                iphone_tethering,
+            },
             &mut observer,
         )
     };
@@ -1886,6 +1926,18 @@ pub unsafe fn open(
     Vec::leak(core::mem::take(&mut devices.ehci_hosts));
     for host in &devices.hda_hosts {
         let location = &host.location;
+        if let Some(class) = host.dsp_class {
+            output::arguments(format_args!(
+                "{}",
+                stela_drivers::probe::native::hda::dsp_mode_line(location, class)
+            ));
+        }
+        for readback in host.control_readbacks.iter() {
+            output::arguments(format_args!(
+                "HOST HD AUDIO {location}: {readback:?}, gone on past as Linux's azx_init_pci \
+                 does\n"
+            ));
+        }
         for codec in &host.codecs {
             let graph = &codec.graph;
             match &codec.setup {
@@ -1911,8 +1963,13 @@ pub unsafe fn open(
             ));
         }
     }
-    // HD Audio controllers stay attached for the boot; no guest audio device
-    // consumes them yet.
+    // HD Audio controllers stay attached for the boot. Only `--audio` binds
+    // them (`Observer::host_audio`); then the first one that starts an
+    // analog output plays the guest's sound (`super::audio`).
+    super::audio::hda_controllers(devices.hda_hosts.len());
+    if audio {
+        super::audio::start_hda_output(&mut devices.hda_hosts, root);
+    }
     Vec::leak(core::mem::take(&mut devices.hda_hosts));
     // A USB device can connect, train its link and answer its first
     // commands after its controller's start looked at the ports: the
@@ -1924,6 +1981,7 @@ pub unsafe fn open(
         .chain(medium.map(Named::Unique))
         .chain(preboot.map(|target| Named::Disk(target.clone())))
         .chain(fdr.map(Named::Host))
+        .chain(journal.map(Named::Unique))
         .collect();
     let service = |partition: PartitionDevice<Window>, role: &str| -> Box<dyn BlockDevice> {
         output::arguments(format_args!(
@@ -2073,8 +2131,16 @@ pub unsafe fn open(
     // The log only: the serials stay off the screen.
     for (named, reported) in storage::serial_fallbacks(&mut devices.disks, &required) {
         output::arguments(format_args!(
-            "HOST DISK no disk reports serial {}; its partition GUID is on the disk reporting {}, which is taken\n",
-            stela_contracts::masked::Tail(&named),
+            "HOST DISK no disk reports {}; its partition GUID is on the disk reporting {}, which is taken\n",
+            storage::DiskKey::of(&named),
+            stela_contracts::masked::Tail(&reported)
+        ));
+    }
+    for (named, reported) in storage::disk_guid_names(&mut devices.disks, &required) {
+        output::arguments(format_args!(
+            "HOST DISK {} names a disk the firmware reported no serial for: the disk \
+             reporting serial {}, which is taken\n",
+            storage::DiskKey::of(&named),
             stela_contracts::masked::Tail(&reported)
         ));
     }
@@ -2176,10 +2242,38 @@ pub unsafe fn open(
         devices: core::mem::take(&mut devices.inputs),
         root,
     };
-    let links = super::network::Links {
+    let mut links = super::network::Links {
         devices: core::mem::take(&mut devices.nics),
         root,
     };
+    // The phone's own state line, from its bind: the tethering link says
+    // which receive framing it negotiated and whether the phone has opened
+    // the data path. Only the iPhone is asked, so no other adapter's report
+    // gains a state line.
+    for device in &mut links.devices {
+        // Each phone sharing its connection over USB is named, so a boot
+        // log shows the phone was found and used like a USB Ethernet port.
+        // An iPhone's driver is experimental, and the line says so.
+        if let Some(phone) = device.tethering() {
+            match device {
+                stela_drivers::probe::Adapter::UsbIphone(_) => output::arguments(format_args!(
+                    "USB tethering: {phone} (iPhone, experimental)\n"
+                )),
+                _ => output::arguments(format_args!(
+                    "USB tethering: {phone} ({}, {})\n",
+                    device.driver(),
+                    device.location()
+                )),
+            }
+        }
+        let stela_drivers::probe::Adapter::UsbIphone(phone) = device else {
+            continue;
+        };
+        use stela_drivers::net::Link as _;
+        if let Some(state) = phone.diagnostic() {
+            output::arguments(format_args!("USB iphone {}: {state}\n", phone.location));
+        }
+    }
     let usb = super::usb::HostUsb::new(
         core::mem::take(&mut devices.usb_hosts),
         core::mem::take(&mut devices.usb4_hosts),
@@ -2200,6 +2294,7 @@ pub unsafe fn open(
         .chain(medium.map(Named::Unique))
         .chain(preboot.map(|target| Named::Disk(target.clone())))
         .chain(fdr.map(Named::Host))
+        .chain(journal.map(Named::Unique))
         .collect();
     let required = named.len();
     let mut optional: Vec<(Named, Optional)> = store
@@ -2211,7 +2306,8 @@ pub unsafe fn open(
     let not_driven = devices
         .unsupported
         .iter()
-        .filter(|(_, class, _)| class[0] == 0x01)
+        // Mass storage, or an SD and eMMC host.
+        .filter(|(_, class, _)| matches!(class, [0x01, ..] | [0x08, 0x05, _]))
         .map(|(address, _, why)| format!("{address} {why}"))
         .chain(
             devices
@@ -2309,6 +2405,12 @@ pub unsafe fn open(
             Optional::Log => log_partition = partition,
         }
     }
+    let journal = journal.map(|_| {
+        service(
+            opened.pop().expect("the update's undo journal"),
+            " (update undo journal)",
+        )
+    });
     let fdr = fdr.map(|_| service(opened.pop().expect("FDR storage"), " (FDR storage)"));
     let preboot = preboot.map(|_| {
         service(
@@ -2378,6 +2480,7 @@ pub unsafe fn open(
         store: store_partition,
         log: log_partition,
         fdr,
+        journal,
         inputs,
         links,
         network_account,
@@ -2475,13 +2578,22 @@ fn prepare(
     })?;
     let identity = disks[index].identity().clone();
     // The log only: the serials stay off the screen.
-    if identity.serial != plan.serial {
-        output::arguments(format_args!(
-            "INSTALLER no disk reports serial {}; the chosen disk's size and first blocks are \
-             on the disk reporting {}, which is taken\n",
-            stela_contracts::masked::Tail(&plan.serial),
+    match storage::DiskKey::of(&plan.serial) {
+        key @ storage::DiskKey::DiskGuid(_) => output::arguments(format_args!(
+            "INSTALLER the chosen disk is named by its {key}, as the firmware reported no \
+             serial for it; its size and first blocks are on the disk reporting serial {}, \
+             which is taken\n",
             stela_contracts::masked::Tail(&identity.serial)
-        ));
+        )),
+        storage::DiskKey::Serial(serial) if identity.serial != serial => {
+            output::arguments(format_args!(
+                "INSTALLER no disk reports serial {}; the chosen disk's size and first blocks \
+                 are on the disk reporting {}, which is taken\n",
+                stela_contracts::masked::Tail(serial),
+                stela_contracts::masked::Tail(&identity.serial)
+            ))
+        }
+        storage::DiskKey::Serial(_) => {}
     }
     let name = storage::describe(&identity);
     crate::status::progress(&name);
@@ -2803,6 +2915,8 @@ pub struct Opened {
     /// The partition holding the USB's boot log, found by its GUID.
     pub log: Option<Box<dyn BlockDevice>>,
     pub fdr: Option<Box<dyn BlockDevice>>,
+    /// The stick's data partition with the update's undo journal.
+    pub journal: Option<Box<dyn BlockDevice>>,
     pub inputs: Inputs,
     pub links: super::network::Links,
     /// Each network adapter found and not started, and why

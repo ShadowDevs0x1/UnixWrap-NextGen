@@ -86,6 +86,36 @@ fn a_laptop_takes_its_features_unless_laptop_off_and_the_option_round_trips() {
 }
 
 #[test]
+fn intel_gpu_driver_takes_auto_i915_or_xe_and_the_option_round_trips() {
+    use crate::intel_driver::Choice;
+    let plain = System::parse("--system").unwrap();
+    assert_eq!(plain.intel_gpu_driver, None);
+    assert_eq!(plain.intel_gpu_driver(), Choice::Auto);
+    assert_eq!(plain.to_string(), "--system");
+    for (text, choice) in [
+        ("--system --intel-gpu-driver auto", Choice::Auto),
+        ("--system --intel-gpu-driver i915", Choice::I915),
+        ("--system --intel-gpu-driver xe", Choice::Xe),
+        ("--system --i915-guc off --intel-gpu-driver xe", Choice::Xe),
+    ] {
+        let options = System::parse(text).unwrap();
+        assert_eq!(options.intel_gpu_driver(), choice);
+        assert_eq!(options.to_string(), text);
+    }
+    for (text, error) in [
+        ("--system --intel-gpu-driver", Error::IntelGpuDriver),
+        ("--system --intel-gpu-driver XE", Error::IntelGpuDriver),
+        ("--system --intel-gpu-driver nouveau", Error::IntelGpuDriver),
+        (
+            "--system --intel-gpu-driver xe --intel-gpu-driver i915",
+            Error::DuplicateIntelGpuDriver,
+        ),
+    ] {
+        assert_eq!(System::parse(text).err(), Some(error), "{text}");
+    }
+}
+
+#[test]
 fn i915_guc_takes_auto_off_or_on_and_the_option_round_trips() {
     use crate::intel_guc::Setting;
     let plain = System::parse("--system").unwrap();
@@ -169,6 +199,32 @@ fn an_asus_laptop_runs_in_performance_unless_asus_mode_says_otherwise() {
 }
 
 #[test]
+fn the_refill_cap_is_the_engines_unless_given() {
+    assert_eq!(System::parse("--system").unwrap().refill_cap(), None);
+    for (text, pages) in [
+        ("--system --refill-cap 0", 0),
+        ("--system --refill-cap 512", 512),
+        ("--system --refill-cap 8192", 8192),
+    ] {
+        let options = System::parse(text).unwrap();
+        assert_eq!(options.refill_cap(), Some(pages), "{text}");
+        assert_eq!(options.to_string(), text);
+    }
+    for (text, error) in [
+        ("--system --refill-cap", Error::RefillCap),
+        ("--system --refill-cap 8193", Error::RefillCap),
+        ("--system --refill-cap -1", Error::RefillCap),
+        ("--system --refill-cap many", Error::RefillCap),
+        (
+            "--system --refill-cap 1 --refill-cap 2",
+            Error::DuplicateRefillCap,
+        ),
+    ] {
+        assert_eq!(System::parse(text).err(), Some(error), "{text}");
+    }
+}
+
+#[test]
 fn sharing_aliases_is_off_unless_asked_for() {
     let plain = System::parse("--system").unwrap();
     assert!(!plain.share_aliases());
@@ -230,7 +286,7 @@ fn the_tlbi_keep_is_off_unless_asked_for_and_its_check_needs_it() {
 #[test]
 fn a_gpu_link_keeps_the_firmwares_aspm_unless_gpu_aspm_turns_it_off() {
     let plain = System::parse("--system").unwrap();
-    assert_eq!(plain.gpu_aspm(), GpuAspm::Firmware);
+    assert_eq!(plain.gpu_aspm(None), GpuAspm::Firmware);
     assert_eq!(plain.gpu_aspm, None);
     assert_eq!(plain.to_string(), "--system");
     for (text, aspm) in [
@@ -239,7 +295,9 @@ fn a_gpu_link_keeps_the_firmwares_aspm_unless_gpu_aspm_turns_it_off() {
         ("--system --acpi-hardware --gpu-aspm off", GpuAspm::Off),
     ] {
         let options = System::parse(text).unwrap();
-        assert_eq!(options.gpu_aspm(), aspm);
+        assert_eq!(options.gpu_aspm(None), aspm);
+        // The line wins on a PC whose links go without it by default.
+        assert_eq!(options.gpu_aspm(Some("a PC")), aspm);
         assert_eq!(options.to_string(), text);
     }
     for (text, error) in [
@@ -251,6 +309,23 @@ fn a_gpu_link_keeps_the_firmwares_aspm_unless_gpu_aspm_turns_it_off() {
         ),
     ] {
         assert_eq!(System::parse(text).err(), Some(error), "{text}");
+    }
+}
+
+#[test]
+fn a_yoga_slim_7_pro_16ach6_turns_its_gpu_links_aspm_off_unasked() {
+    // The table walk keeps each string's NUL.
+    let yoga = GpuAspm::off_by_default(b"LENOVO\0", b"82QQ\0");
+    assert_eq!(yoga, Some("Lenovo Yoga Slim 7 Pro 16ACH6"));
+    let plain = System::parse("--system").unwrap();
+    assert_eq!(plain.gpu_aspm(yoga), GpuAspm::Off);
+    for (vendor, product) in [
+        (&b"LENOVO\0"[..], &b"82QR\0"[..]),
+        (b"LENOVO\0", b"82QQ1\0"),
+        (b"ASUSTeK COMPUTER INC.\0", b"82QQ\0"),
+        (b"LENOVO\0", b"\0"),
+    ] {
+        assert_eq!(GpuAspm::off_by_default(vendor, product), None);
     }
 }
 
@@ -577,6 +652,42 @@ fn chosen_disk_round_trips_and_the_mount_refuses_it_unreplaced() {
     assert!(System::parse_resolved(&resolved).is_ok());
 }
 
+/// An iPhone's USB tethering is on for every boot: a line without either
+/// option gets it from the boot's defaults, `--no-iphone-tethering` turns it
+/// off and wins over a hand-written `--iphone-tethering`, and the old option
+/// a stick line may still hold keeps parsing. Each line round-trips as
+/// written, so setup's lines are unchanged.
+#[test]
+fn iphone_tethering_is_on_for_every_boot_unless_turned_off() {
+    let mut plain = round_trip("--system --guest-network");
+    assert!(plain.guest_network && !plain.iphone_tethering && !plain.no_iphone_tethering);
+    assert_eq!(plain.to_string(), "--system --guest-network");
+    plain.apply_feature_defaults();
+    assert!(plain.iphone_tethering, "on by default");
+    let mut bare = round_trip("--system");
+    bare.apply_feature_defaults();
+    assert!(bare.iphone_tethering, "on without --guest-network too");
+    assert!(!System::default().to_string().contains(NO_IPHONE_TETHERING));
+
+    let line = format!("--system --guest-network {NO_IPHONE_TETHERING}");
+    let mut off = round_trip(&line);
+    assert!(off.no_iphone_tethering);
+    assert_eq!(off.to_string(), line);
+    off.apply_feature_defaults();
+    assert!(!off.iphone_tethering, "--no-iphone-tethering turns it off");
+
+    let old = "--system --guest-network --iphone-tethering";
+    let mut kept = round_trip(old);
+    assert!(kept.iphone_tethering);
+    assert_eq!(kept.to_string(), old, "an old stick line still parses");
+    kept.apply_feature_defaults();
+    assert!(kept.iphone_tethering);
+
+    let mut both = round_trip("--system --iphone-tethering --no-iphone-tethering");
+    both.apply_feature_defaults();
+    assert!(!both.iphone_tethering, "--no-iphone-tethering wins");
+}
+
 /// `--medium-read-ahead` takes the install medium's read-ahead in 1 MiB
 /// chunks, 0 (read only when asked) to [`MAX_MEDIUM_READ_AHEAD`], once, for
 /// an `--install`; without it the engine takes its own default.
@@ -683,6 +794,95 @@ fn the_bluetooth_lend_round_trips_and_is_off_by_default() {
     let options = round_trip(&line);
     assert!(options.bluetooth_lend && options.bluetooth_trace);
     assert_eq!(options.to_string(), line);
+}
+
+/// The guest's PCIe Wi-Fi path is off unless asked for, even with
+/// `--input`, and either stage survives the line a setup writes.
+#[test]
+fn the_native_wifi_options_round_trip_and_are_off_by_default() {
+    assert!(!System::default().wifi_native && !System::default().wifi_native_port);
+    let plain = round_trip("--system --input");
+    assert!(!plain.wifi_native && !plain.wifi_native_port);
+    let line = format!("--system --storage {DISK} --input {BLUETOOTH_LEND} {WIFI_NATIVE}");
+    let options = round_trip(&line);
+    assert!(options.wifi_native && !options.wifi_native_port);
+    assert_eq!(options.to_string(), line);
+    let line = format!("--system --storage {DISK} {WIFI_NATIVE_PORT}");
+    let options = round_trip(&line);
+    assert!(options.wifi_native_port && !options.wifi_native);
+    assert_eq!(options.to_string(), line);
+    assert!(!System::default().to_string().contains("wifi-native"));
+    let line = format!("--system --storage {DISK} --input {NO_WIFI_NATIVE}");
+    let options = round_trip(&line);
+    assert!(options.no_wifi_native && !options.wifi_native);
+    assert_eq!(options.to_string(), line);
+    assert!(!System::default().no_wifi_native);
+}
+
+/// The guest's USB speaker is off unless asked for, and `--audio-check`,
+/// whose name starts the same, is a different option.
+#[test]
+fn sound_and_bluetooth_lend_are_on_for_an_input_boot_unless_turned_off() {
+    let mut on = round_trip("--system --input");
+    on.apply_feature_defaults();
+    assert!(on.audio && on.bluetooth_lend);
+    let mut off = round_trip("--system --input --no-audio --no-bluetooth-lend");
+    off.apply_feature_defaults();
+    assert!(!off.audio && !off.bluetooth_lend);
+    let mut both = round_trip("--system --input --audio --no-audio");
+    both.apply_feature_defaults();
+    assert!(!both.audio, "--no-audio wins over a hand-written --audio");
+    let mut plain = round_trip("--system");
+    plain.apply_feature_defaults();
+    assert!(
+        !plain.audio && !plain.bluetooth_lend,
+        "no hub without --input"
+    );
+    assert!(
+        plain.intel_wifi_wide,
+        "the wide Intel Wi-Fi bring-up is on for every boot"
+    );
+    let mut narrow = round_trip("--system --no-intel-wifi-wide");
+    narrow.apply_feature_defaults();
+    assert!(!narrow.intel_wifi_wide);
+    assert_eq!(
+        System::parse("--system --no-audio --no-audio"),
+        Err(Error::DuplicateNoAudio)
+    );
+}
+
+/// ACPI hardware mode's off switch round-trips, is off unless given, and
+/// wins over a hand-written `--acpi-hardware`; a laptop takes the mode by
+/// its FADT's profile (`acpi_hardware::decide`), not from the line.
+#[test]
+fn no_acpi_hardware_round_trips_and_wins_over_acpi_hardware() {
+    assert!(!System::default().no_acpi_hardware);
+    assert!(!System::default().to_string().contains(NO_ACPI_HARDWARE));
+    let off = round_trip(&format!("--system --input {NO_ACPI_HARDWARE}"));
+    assert!(off.no_acpi_hardware && !off.acpi_hardware);
+    let mut both = round_trip("--system --acpi-hardware --no-acpi-hardware");
+    assert!(both.acpi_hardware && both.no_acpi_hardware);
+    both.apply_feature_defaults();
+    assert!(!both.acpi_hardware, "--no-acpi-hardware wins");
+    // The line alone never turns it on: the boot's reading of the PC does.
+    let mut plain = round_trip("--system --input");
+    plain.apply_feature_defaults();
+    assert!(!plain.acpi_hardware);
+}
+
+#[test]
+fn audio_round_trips_and_is_off_by_default() {
+    assert!(!System::default().audio);
+    assert!(!round_trip("--system --input").audio);
+    assert!(!System::default().to_string().contains(AUDIO));
+    let line = format!("--system --storage {DISK} --input {AUDIO}");
+    let options = round_trip(&line);
+    assert!(options.audio && options.audio_check.is_none());
+    assert_eq!(options.to_string(), line);
+    assert_eq!(
+        System::parse("--system --audio --input --audio"),
+        Err(Error::DuplicateAudio)
+    );
 }
 
 #[test]
@@ -1113,6 +1313,21 @@ fn panel_backlight_is_a_flag() {
     let options = System::parse("--system --panel-backlight").unwrap();
     assert!(options.panel_backlight);
     assert!(options.to_string().contains("--panel-backlight"));
+}
+
+#[test]
+fn intel_wifi_wide_is_a_flag() {
+    let default = System::default();
+    assert!(!default.intel_wifi_wide);
+    assert!(!default.to_string().contains("--intel-wifi-wide"));
+    let options = System::parse("--system --intel-wifi-wide").unwrap();
+    assert!(options.intel_wifi_wide);
+    assert!(options.to_string().contains("--intel-wifi-wide"));
+    assert!(
+        !System::parse("--system --wifi HomeNet")
+            .unwrap()
+            .intel_wifi_wide
+    );
 }
 
 mod constraints;

@@ -303,8 +303,8 @@ pub struct Bounds {
 /// cores take the whole budget and the integrated GPU drops to its lowest
 /// clock (MGKFN's i5-1235U log: `package(hot/power/prochot)%=0/100/0
 /// package_w=15.0` with `rcs0 clock: gpu 100 MHz (asked 300, 100-1200);
-/// perf limit reasons ...: pl1`). Off by default, so nothing changes until
-/// a startup switch sets it before the processors make their request.
+/// perf limit reasons ...: pl1`). Set before the other processors make
+/// their request, by `--cpu-balanced` or by [`crate::cpu_balance::decide`].
 pub static INTEL_BALANCED: AtomicBool = AtomicBool::new(false);
 
 /// IA32_HWP_REQUEST's energy preference under [`INTEL_BALANCED`].
@@ -996,7 +996,7 @@ impl Tally {
         if off != 0 {
             line.push_str(&format!(
                 "HOST POWER turbo is off on {off} processors: the PC's firmware switched it off \
-                 and Stela leaves it so, so they run at most at their base clock; the turbo or \
+                 and Stambha leaves it so, so they run at most at their base clock; the turbo or \
                  boost setting in the firmware's setup switches it on\n"
             ));
         }

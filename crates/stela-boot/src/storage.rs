@@ -234,6 +234,19 @@ fn root_bridges() -> Vec<(u16, core::ops::RangeInclusive<u8>)> {
 /// functions.
 const CENSUS_LINES: usize = 256;
 
+/// Whether the firmware PCI census saw a MediaTek Wi-Fi controller the
+/// driver takes (MT7921, MT7922 or MT7925), whose rings need a larger
+/// 32-bit passthrough DMA pool below 4 GiB
+/// (`stela_drivers::net::wifi::mediatek::identity::takes`). On 16 MiB an
+/// MT7925, a MECHREVO laptop's MT7922 (#57) and a Ryzen 5 5500U laptop's
+/// MT7921 (14c3:7961) each failed `Ring(Memory(OutOfMemory))`.
+static MT792X_PRESENT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Whether the PCI census observed such a controller.
+pub(crate) fn mt792x_present() -> bool {
+    MT792X_PRESENT.load(core::sync::atomic::Ordering::Relaxed)
+}
+
 /// One `HOST PCI` line for each function the firmware lists, with what the
 /// drivers will do with it, written while the firmware still stores the
 /// boot log: a later report that names only a PCI address then maps to a
@@ -242,6 +255,12 @@ fn report_census(functions: &[crate::pci_io::FunctionObservation]) {
     static REPORTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
     if REPORTED.swap(true, core::sync::atomic::Ordering::Relaxed) {
         return;
+    }
+    if functions.iter().any(|function| {
+        let identity = function.identity();
+        stela_drivers::net::wifi::mediatek::identity::takes(identity.vendor, identity.device)
+    }) {
+        MT792X_PRESENT.store(true, core::sync::atomic::Ordering::Relaxed);
     }
     let displays: Vec<_> = functions
         .iter()
@@ -305,10 +324,10 @@ fn report_census(functions: &[crate::pci_io::FunctionObservation]) {
                 functions.len()
             )),
             NvidiaNotice::NotDriven => output::arguments(format_args!(
-                "UNSUPPORTED host GPU: no NVIDIA display controller here is of a chip Stela drives: {nvidia:04x?}\n"
+                "UNSUPPORTED host GPU: no NVIDIA display controller here is of a chip Stambha drives: {nvidia:04x?}\n"
             )),
             NvidiaNotice::NotYet => output::arguments(format_args!(
-                "HOST GPU: no NVIDIA display controller of a chip Stela drives among {} PCI \
+                "HOST GPU: no NVIDIA display controller of a chip Stambha drives among {} PCI \
                  functions yet (NVIDIA devices {nvidia:04x?}); {} PCI ports show nothing below \
                  them, and each whose power ACPI reports off is powered on after the firmware's \
                  exit\n",
@@ -360,6 +379,9 @@ fn plan_gpu_memory(functions: &[crate::pci_io::FunctionObservation]) {
     // The BAR each GPU's driver maps whole, where it does, and its kernel.
     let mut apertures = Vec::new();
     let mut kernels = Vec::new();
+    // Each AMD integrated GPU's register BAR, where its carve-out is read
+    // (`GpuPlan::carve_out`).
+    let mut carve_outs = Vec::new();
     let mut addresses = Vec::new();
     for identity in functions
         .iter()
@@ -389,6 +411,7 @@ fn plan_gpu_memory(functions: &[crate::pci_io::FunctionObservation]) {
                 });
                 apertures.push(None);
                 kernels.push(None);
+                carve_outs.push(None);
                 continue;
             }
         };
@@ -410,6 +433,7 @@ fn plan_gpu_memory(functions: &[crate::pci_io::FunctionObservation]) {
             });
             apertures.push(None);
             kernels.push(None);
+            carve_outs.push(None);
             continue;
         }
         let (integrated, how) = gpu_kind(stack, &adapter, &bridges);
@@ -434,6 +458,10 @@ fn plan_gpu_memory(functions: &[crate::pci_io::FunctionObservation]) {
         });
         apertures.push(stack.kernel.aperture.map(|bar| (adapter.address, bar)));
         kernels.push(Some(&stack.kernel));
+        carve_outs.push(
+            (integrated && stack.kernel.discovered_integrated.is_some())
+                .then(|| (adapter.address, (stack.kernel.registers)(&adapter) as u8)),
+        );
     }
     let started = stela_drivers::gpu::selection::started(&found);
     let aperture: u64 = started
@@ -466,6 +494,18 @@ fn plan_gpu_memory(functions: &[crate::pci_io::FunctionObservation]) {
         Memory::Shared => GpuMemory::Shared,
         Memory::Display => GpuMemory::Display,
     };
+    // Only an integrated GPU that draws has its carve-out read: the plan
+    // counts it nowhere else.
+    if memory == GpuMemory::Shared {
+        GPU_CARVE_OUT.store(
+            started
+                .iter()
+                .filter_map(|&index| carve_outs[index])
+                .map(|(address, registers)| carve_out(address, registers))
+                .sum(),
+            core::sync::atomic::Ordering::Relaxed,
+        );
+    }
     if screen.is_err() && memory == GpuMemory::Display {
         output::arguments(format_args!(
             "HOST GPU the firmware's screen is on no function found, so an integrated GPU that \
@@ -501,6 +541,27 @@ fn aperture_tables(address: stela_drivers::bus::pci::Address, bar: u8) -> u64 {
         tables >> 20
     ));
     tables
+}
+
+/// The carve-out of the AMD integrated GPU at `address`, whose register
+/// BAR is `registers` (`GpuPlan::carve_out`): the MiB its
+/// `RCC_CONFIG_MEMSIZE` reports, said in a line; zero where it is not read.
+fn carve_out(address: stela_drivers::bus::pci::Address, registers: u8) -> u64 {
+    match crate::pci_io::amd_vram_mib(address, registers) {
+        Ok(mib) => {
+            output::arguments(format_args!(
+                "HOST GPU {address} has a VRAM carve-out of {mib}M (RCC_CONFIG_MEMSIZE), its \
+                 own memory beside the share\n"
+            ));
+            u64::from(mib) << 20
+        }
+        Err(why) => {
+            output::arguments(format_args!(
+                "HOST GPU {address} carve-out not read, so the share counts none: {why}\n"
+            ));
+            0
+        }
+    }
 }
 
 /// Whether the GPU at `adapter` is integrated, by `stack`'s table or its IP
@@ -568,6 +629,9 @@ static GPU_MEMORY: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::
 /// The page tables of the apertures the started GPUs' drivers map whole.
 static GPU_APERTURE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
+/// The carve-outs of the AMD integrated GPUs that start (`GpuPlan::carve_out`).
+static GPU_CARVE_OUT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
 /// Whether every GPU that starts has a driver whose heap need was measured
 /// (`GpuPlan::bounded`).
 static GPU_BOUNDED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
@@ -595,6 +659,7 @@ pub fn gpu_plan() -> stela_boot_core::host_memory::GpuPlan {
         aperture: GPU_APERTURE.load(core::sync::atomic::Ordering::Relaxed),
         bounded: GPU_BOUNDED.load(core::sync::atomic::Ordering::Relaxed),
         fallback: GPU_FALLBACK.load(core::sync::atomic::Ordering::Relaxed),
+        carve_out: GPU_CARVE_OUT.load(core::sync::atomic::Ordering::Relaxed),
     }
 }
 
@@ -663,7 +728,7 @@ pub fn install_caution() -> Option<stela_boot_core::install_caution::Caution> {
     let caution = stela_boot_core::install_caution::Caution::new(notice, other);
     if caution.is_some() {
         output::arguments(format_args!(
-            "INSTALL CAUTION {notice:?}: no graphics card Stela drives among {} PCI functions; \
+            "INSTALL CAUTION {notice:?}: no graphics card Stambha drives among {} PCI functions; \
              Install macOS asks before its disk picker\n",
             functions.len()
         ));

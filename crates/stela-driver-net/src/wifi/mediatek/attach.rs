@@ -18,7 +18,7 @@ use super::{
         self, LoadError, Requests,
         clc::{Environment as ClcEnvironment, Inputs as ClcInputs},
     },
-    identity::PciIdentity,
+    identity::{Chip, PciIdentity},
     mcu::device::Context,
     registers::MmioBar,
     ring::MmioQueue,
@@ -113,6 +113,9 @@ pub struct Attached<C: 'static> {
     /// The firmware reported no valid station address, so the station took
     /// a random locally administered one, as `mt76_eeprom_override` does.
     pub random_address: bool,
+    /// What the chip read when it gave the driver ownership only after a
+    /// WLAN subsystem reset.
+    pub own_refusal: Option<control::OwnRefusal>,
 }
 
 /// `mt76_eeprom_override`: the firmware's station address when it is a
@@ -128,18 +131,30 @@ fn station_address(reported: Option<Mac>, entropy: &dyn Entropy) -> Option<(Mac,
     Some((Mac(bytes), true))
 }
 
+/// The band the first interface is created on. The MT7925 firmware takes
+/// `0xff`, no band yet. The MT7921/22 firmware has no such value: an
+/// interface left on `0xff` keeps its OMAC address unbound, so unicast
+/// frames to the station never arrive. Its interface sits on band 0, as in
+/// `mt76_connac_mcu_uni_add_dev`.
+fn first_interface_band(chip: Chip) -> u8 {
+    if chip == Chip::Mt7925 { 0xff } else { 0 }
+}
+
 /// `MT792x_MCU_INIT_RETRY_COUNT`: how many times a bring-up is tried, each
 /// after a WLAN subsystem reset, before the function is given up.
 pub const BRING_UP_ATTEMPTS: u32 = 10;
 
 /// Whether a failed bring-up may succeed after a WLAN subsystem reset, as
 /// `mt7925_init_hardware` retries `__mt7925_init_hardware`. A function that
-/// stopped answering (`bus_hung`), missing firmware or regulatory input, or
+/// stopped answering (`bus_hung`), one that refused ownership before and
+/// after its own WLAN subsystem reset, missing firmware or regulatory input, or
 /// a refused chip never will.
 fn retryable(error: &AttachError) -> bool {
     match error {
         AttachError::Bootstrap(bootstrap::Error::Control(
-            control::Error::Unavailable { .. } | control::Error::Register(_),
+            control::Error::Unavailable { .. }
+            | control::Error::Register(_)
+            | control::Error::DriverOwnRefused { .. },
         )) => false,
         AttachError::Bootstrap(_) => true,
         _ => false,
@@ -203,6 +218,8 @@ pub struct Hardware<C: 'static> {
     /// The bring-up runs from station polls: every command waits at most the
     /// runtime bound.
     polled: bool,
+    /// The last ownership refusal a WLAN subsystem reset ended.
+    own_refusal: Option<control::OwnRefusal>,
 }
 
 impl<C: 'static> Hardware<C> {
@@ -230,7 +247,7 @@ impl<C: 'static> Hardware<C> {
     async fn attempt(&mut self, address: Option<Mac>) -> Result<BroughtUp<C>, AttachError> {
         let owner: Arc<dyn Any> = self.resource.clone();
         // SAFETY: `attach`'s contract holds for the kept window and owner.
-        let identity = unsafe {
+        let (identity, refusal) = unsafe {
             bootstrap::identify(
                 self.pci,
                 self.base,
@@ -241,6 +258,8 @@ impl<C: 'static> Hardware<C> {
             )
         }
         .await?;
+        self.own_refusal = refusal.or(self.own_refusal);
+        let chip = identity.chip;
         // Both images load before the controller claims the function.
         let prepared = Requests::new(&identity)
             .load(self.firmware)
@@ -267,7 +286,7 @@ impl<C: 'static> Hardware<C> {
             self.release_failed();
         }
         match self
-            .program(controller, installed, &prepared, address)
+            .program(controller, installed, &prepared, address, chip)
             .await
         {
             Ok(up) => Ok(up),
@@ -290,6 +309,7 @@ impl<C: 'static> Hardware<C> {
         installed: Result<(), bootstrap::Error>,
         prepared: &firmware::Prepared<'_>,
         address: Option<Mac>,
+        chip: Chip,
     ) -> Result<BroughtUp<C>, Failed<C>> {
         let steps: Result<_, AttachError> = async {
             installed?;
@@ -341,11 +361,12 @@ impl<C: 'static> Hardware<C> {
                 .ok_or(AttachError::NoAddress)?,
             };
             // `mt7925_add_interface`'s first interface: BSS, OMAC and WMM 0,
-            // no band yet, and the broadcast WCID `MT792x_WTBL_RESERVED - 0`.
+            // no band yet (see [`first_interface_band`]), and the broadcast
+            // WCID `MT792x_WTBL_RESERVED - 0`.
             let context = Context {
                 bss_index: 0,
                 omac_index: 0,
-                band_index: 0xff,
+                band_index: first_interface_band(chip),
                 wmm_index: 0,
                 link_index: 0,
                 broadcast_wcid: 19,
@@ -480,10 +501,12 @@ pub unsafe fn attach<C: 'static>(
         entropy: inputs.entropy.clone(),
         failed: Vec::new(),
         polled: false,
+        own_refusal: None,
     };
     // The attach runs the same stepped bring-up a recovery steps through,
     // to completion.
     let up = block_on(hardware.bring_up(None))?;
+    let own_refusal = hardware.own_refusal;
     Ok(Attached {
         station: Station::new(
             up.link,
@@ -496,6 +519,7 @@ pub unsafe fn attach<C: 'static>(
         .with_recovery(Box::new(Recoverer::new(hardware))),
         firmware_domain_unused: up.firmware_domain_unused,
         random_address: up.random_address,
+        own_refusal,
     })
 }
 
@@ -562,11 +586,19 @@ mod tests {
             entropy: Arc::new(Fixed(1)),
             failed: Vec::new(),
             polled: true,
+            own_refusal: None,
         };
         // Never polled: only its size is read.
         let attempt = recovery(hardware, Mac([2, 0, 0, 0, 0, 1]));
         let bytes = core::mem::size_of_val(&attempt);
         assert!(bytes <= RECOVERY_ATTEMPT_BYTES, "{bytes} bytes");
+    }
+
+    #[test]
+    fn only_the_mt7925_first_interface_is_created_without_a_band() {
+        assert_eq!(first_interface_band(Chip::Mt7925), 0xff);
+        assert_eq!(first_interface_band(Chip::Mt7921), 0);
+        assert_eq!(first_interface_band(Chip::Mt7922), 0);
     }
 
     #[test]
@@ -617,8 +649,25 @@ mod tests {
             .unwrap(),
             4
         );
-        // A function that stopped answering, or missing inputs, end at once.
-        for error in [gone(), AttachError::NoChannel, AttachError::NoAddress] {
+        let refused = AttachError::Bootstrap(bootstrap::Error::Control(
+            control::Error::DriverOwnRefused {
+                before: control::OwnRefusal {
+                    lpctl: 4,
+                    misc: 3,
+                    aspm: false,
+                },
+                step: "driver own after the reset",
+                last: 4,
+            },
+        ));
+        // A function that stopped answering or refused ownership through its
+        // reset, or missing inputs, end at once.
+        for error in [
+            refused,
+            gone(),
+            AttachError::NoChannel,
+            AttachError::NoAddress,
+        ] {
             let mut error = Some(error);
             let mut tries = 0;
             assert!(

@@ -13,6 +13,7 @@
 //! adapter). Its registers and DMA pages are identity-mapped in the
 //! loader's root, so every frame moves inside that root
 //! (`storage::RestoreRoot`), as block and input I/O do.
+
 mod security;
 use super::storage::RestoreRoot;
 use crate::Refusal;
@@ -28,7 +29,7 @@ use stela_contracts::refuse;
 use stela_drivers::{
     Clock,
     net::{Link, LinkError, Mac},
-    probe::Adapter,
+    probe::{Absent, Adapter},
 };
 use stela_runtime::net::{
     Backoff, HttpPost, HttpRequest, HttpTransfer, NetError, Stack, TlsUnavailable, Transfer,
@@ -41,7 +42,17 @@ use stela_soc::machine::AppleDevices;
 pub const RELAY_BUFFER: usize = 1 << 20;
 
 /// No adapter a native driver runs: what to connect, as the screen says it.
-const NO_ADAPTER: &str = "No supported network adapter. Connect wired Ethernet: most Intel and Realtek adapters, Aquantia adapters, Broadcom's BCM5720, BCM5761 and BCM5762, or a Realtek or ASIX USB adapter.";
+/// How long an install without a network waits for one
+/// ([`HostNetwork::wait_for_one`]) before it stops.
+const WAIT_MS: u64 = 15 * 60 * 1000;
+/// How often that wait looks for a link, and how often it tries an adapter
+/// whose link gave no address again.
+const WAIT_LOOK_MS: u64 = 500;
+const WAIT_RETRY_MS: u64 = 60_000;
+/// What to do about it, as the screen says it meanwhile.
+const WAIT_ADVICE: &str = "Installing macOS needs the internet. Plug in an Ethernet cable, or plug in your phone and turn on USB tethering now. Keep the phone unlocked. The install goes on by itself.";
+
+const NO_ADAPTER: &str = "No supported network adapter. Connect wired Ethernet: most Intel and Realtek adapters, Aquantia adapters, Broadcom's BCM5720, BCM5761 and BCM5762, a Realtek or ASIX USB adapter, an Android phone with USB tethering on, or an iPhone that already trusts this computer for USB tethering.";
 /// What the screen says when DHCP gives the first adapter no lease.
 const NO_LEASE: &str = "No automatic network address. Connect Ethernet to a network with DHCPv4 or IPv6 router advertisements, or set an address with `stambha settings --ipv4 ADDRESS/PREFIX` on another computer. Stateful DHCPv6 is unsupported.";
 
@@ -72,16 +83,24 @@ impl Links {
         carriers
     }
 
+    /// Let the USB adapters that left the bus go ([`Adapter::gone`]).
+    fn drop_gone(&mut self) {
+        let devices = &mut self.devices;
+        in_loader_root(self.root, || devices.retain(|device| !device.gone()));
+    }
+
     /// The adapters with carrier now first, each group in probe order: a
     /// cable in the second of two adapters is tried first, not after the
-    /// first adapter's whole wait for a link.
+    /// first adapter's whole wait for a link. An iPhone that has not opened
+    /// its tethering link (only charging, say) comes last, so no other
+    /// adapter waits behind its link wait.
     fn carrier_first(&mut self) {
         let carriers = self.carriers();
         let mut paired: Vec<(bool, Adapter)> = carriers
             .into_iter()
             .zip(core::mem::take(&mut self.devices))
             .collect();
-        paired.sort_by_key(|(carrier, _)| !carrier);
+        paired.sort_by_key(|(carrier, device)| (!carrier, device.idle_phone()));
         self.devices = paired.into_iter().map(|(_, device)| device).collect();
     }
 }
@@ -109,6 +128,10 @@ struct RootLink {
     /// The configured Wi-Fi network's name for a Wi-Fi adapter, empty for a
     /// wired one: hidden in what the link says ([`Self::hidden`]).
     ssid: Vec<u8>,
+    /// The names of the networks set for this boot ([`NETWORKS`]) and of
+    /// those macOS's own Wi-Fi menu asked the adapter to join
+    /// ([`Self::join_network_now`]), hidden as `ssid` is.
+    guest_names: Vec<Vec<u8>>,
 }
 
 /// The frames an adapter took and gave, for the log line of an attempt that
@@ -130,15 +153,23 @@ impl RootLink {
     /// `ssid` is the configured Wi-Fi network's name (`--wifi`), kept for a
     /// Wi-Fi adapter alone.
     fn new(device: Adapter, root: u64, ssid: Option<&str>) -> Self {
-        let ssid = match device.wireless() {
-            true => ssid.unwrap_or_default().as_bytes().to_vec(),
-            false => Vec::new(),
+        let (ssid, guest_names) = match device.wireless() {
+            true => (
+                ssid.unwrap_or_default().as_bytes().to_vec(),
+                NETWORKS
+                    .0
+                    .try_borrow()
+                    .map(|networks| networks.iter().map(|(name, _)| name.clone()).collect())
+                    .unwrap_or_default(),
+            ),
+            false => (Vec::new(), Vec::new()),
         };
         Self {
             device: ManuallyDrop::new(device),
             root,
             frames: Rc::default(),
             ssid,
+            guest_names,
         }
     }
 
@@ -152,6 +183,7 @@ impl RootLink {
         unsafe {
             drop(core::ptr::read(&link.frames));
             drop(core::ptr::read(&link.ssid));
+            drop(core::ptr::read(&link.guest_names));
             ManuallyDrop::take(&mut link.device)
         }
     }
@@ -163,17 +195,28 @@ impl RootLink {
     /// network's lines. A wired adapter's, with no name, stay as they are.
     fn hidden(&self, error: LinkError) -> LinkError {
         match error {
-            LinkError::Adapter(why) => {
-                LinkError::Adapter(network_link::hide_ssid(&why, &self.ssid))
-            }
+            LinkError::Adapter(why) => LinkError::Adapter(self.hide(&why)),
             error => error,
         }
+    }
+
+    /// `text` with every network name the link knows hidden: the
+    /// configured one, the saved ones and each macOS asked to join; and any
+    /// MAC address masked.
+    fn hide(&self, text: &str) -> String {
+        let text = self
+            .guest_names
+            .iter()
+            .fold(network_link::hide_ssid(text, &self.ssid), |text, name| {
+                network_link::hide_ssid(&text, name)
+            });
+        stela_contracts::masked::mask_line(&text).into_owned()
     }
 
     /// The adapter's state line (`Link::diagnostic`) with the network's
     /// name hidden, as in [`Self::hidden`].
     fn state(&self, state: Option<String>) -> Option<String> {
-        state.map(|state| network_link::hide_ssid(&state, &self.ssid))
+        state.map(|state| self.hide(&state))
     }
 
     /// Send `frame` inside the host drivers.
@@ -211,6 +254,14 @@ impl RootLink {
         Some(self.device.carrier())
     }
 
+    /// Whether the adapter left the bus ([`Adapter::gone`]), as
+    /// [`Self::transmit_now`].
+    fn gone_now(&mut self) -> Option<bool> {
+        // SAFETY: as in `carrier`.
+        let _root = unsafe { RestoreRoot::try_enter(self.root) }?;
+        Some(self.device.gone())
+    }
+
     /// The adapter's own state line (`Link::diagnostic`) for a service
     /// turn, as [`Self::transmit_now`]: `None` while another processor is
     /// inside the host drivers.
@@ -229,6 +280,21 @@ impl RootLink {
         Some(self.device.take_join())
     }
 
+    /// The adapter's queued notices (`Link::take_diagnostic`) for a
+    /// service turn, as [`Self::transmit_now`], names and addresses hidden
+    /// ([`Self::hide`]): a join that missed its network names it.
+    fn notices_now(&mut self) -> Option<Vec<String>> {
+        // SAFETY: as in `carrier`.
+        let _root = unsafe { RestoreRoot::try_enter(self.root) }?;
+        let mut notices = Vec::new();
+        while notices.len() < 8
+            && let Some(notice) = self.device.take_diagnostic()
+        {
+            notices.push(self.hide(&notice));
+        }
+        Some(notices)
+    }
+
     /// [`Link::adopt_station`] for a service turn, as
     /// [`Self::transmit_now`].
     fn adopt_now(&mut self, mac: Mac) -> Option<bool> {
@@ -242,6 +308,36 @@ impl RootLink {
         // SAFETY: as in `carrier`.
         let _root = unsafe { RestoreRoot::try_enter(self.root) }?;
         Some(self.arrived())
+    }
+
+    /// [`Link::request_scan`] for a service turn, as [`Self::transmit_now`].
+    fn request_scan_now(&mut self) -> Option<bool> {
+        // SAFETY: as in `carrier`.
+        let _root = unsafe { RestoreRoot::try_enter(self.root) }?;
+        Some(self.device.request_scan())
+    }
+
+    /// [`Link::hold_joins`] for a service turn, as [`Self::transmit_now`].
+    fn hold_joins_now(&mut self, hold: bool) -> Option<()> {
+        // SAFETY: as in `carrier`.
+        let _root = unsafe { RestoreRoot::try_enter(self.root) }?;
+        self.device.hold_joins(hold);
+        Some(())
+    }
+
+    /// [`Link::join_network`] for a service turn, as [`Self::transmit_now`]:
+    /// the network's name is hidden in the link's lines from then on.
+    fn join_network_now(
+        &mut self,
+        ssid: &[u8],
+        secret: stela_drivers::net::wifi::network::Secret,
+    ) -> Option<bool> {
+        // SAFETY: as in `carrier`.
+        let _root = unsafe { RestoreRoot::try_enter(self.root) }?;
+        if !self.guest_names.iter().any(|name| name == ssid) {
+            self.guest_names.push(ssid.to_vec());
+        }
+        Some(self.device.join_network(ssid, secret))
     }
 }
 
@@ -380,7 +476,7 @@ impl HostNetwork {
         // path out, so it is dropped in the loader's root.
         let mut next = 0;
         while next < links.devices.len() {
-            let link = RootLink::new(
+            let mut link = RootLink::new(
                 links.devices.remove(next),
                 links.root,
                 // The network joined first, whose name failures say.
@@ -389,6 +485,14 @@ impl HostNetwork {
             let driver = link.device.driver();
             let wireless = link.device.wireless();
             let location = String::from(link.device.location());
+            // The stack takes the station address once, when it is made: a
+            // Wi-Fi chip names its own only once its firmware runs.
+            if wireless && !station_address(&mut link, "NETWORK") {
+                failures.push(format!("{location}: no station address."));
+                links.devices.insert(next, link.into_device());
+                next += 1;
+                continue;
+            }
             let frames = Rc::clone(&link.frames);
             output::arguments(format_args!(
                 "NETWORK candidate driver={driver} adapter={location} mac={}\n",
@@ -503,6 +607,91 @@ impl HostNetwork {
                 NO_LEASE,
                 failures = failures.join("\n")
             ))
+        }
+    }
+
+    /// An install's network after [`Self::open`] gave `refusal`: waits for
+    /// a cable, a phone's USB tethering or a USB adapter, and opens it.
+    ///
+    /// A phone drops its tethering when the PC's USB ports are taken over
+    /// from the firmware, as their reset looks to it like an unplugged
+    /// cable. 0.6.6 then saw it leave ("SET_CONFIGURATION: USB transaction
+    /// error"), looked no more and stopped the install (Marie, an HP laptop
+    /// with a Galaxy phone). The USB ports are served here as they are while
+    /// macOS runs, and an adapter that starts joins `links`. Keyboards and
+    /// pointers that arrive meanwhile go to `inputs`.
+    pub fn wait_for_one(
+        refusal: crate::Refusal,
+        links: &mut Links,
+        usb: &mut super::usb::HostUsb,
+        inputs: &mut Vec<stela_drivers::input::InputDevice>,
+        clock: Clock,
+        handoff: &crate::handoff::Handoff,
+        options: &stela_boot_core::options::System,
+    ) -> Result<Self> {
+        let mut refusal = refusal;
+        output::arguments(format_args!(
+            "NETWORK waiting up to {} s for one: {refusal}\n",
+            WAIT_MS / 1000
+        ));
+        crate::status::info(WAIT_ADVICE);
+        let mut carriers = links.carriers();
+        let start = output::now();
+        let (mut looked, mut tried, mut shown) = (start, start, u64::MAX);
+        loop {
+            let waited = output::millis_since(start);
+            if waited >= WAIT_MS {
+                output::arguments(format_args!("NETWORK wait ended without one\n"));
+                return Err(refusal);
+            }
+            super::step_watchdog::progress();
+            crate::status::tick();
+            let left = (WAIT_MS - waited) / 1000;
+            if left / 5 != shown {
+                shown = left / 5;
+                crate::status::progress(&format!(
+                    "waiting for a cable or your phone's USB tethering, {} min {:02} s left",
+                    left / 60,
+                    left % 60
+                ));
+            }
+            inputs.extend(usb.poll());
+            let arrived = usb.take_links();
+            let mut open = !arrived.is_empty();
+            for link in arrived {
+                output::arguments(format_args!(
+                    "NETWORK adapter {} joined during the wait\n",
+                    link.location()
+                ));
+                links.devices.insert(0, link);
+            }
+            if !open && output::millis_since(looked) >= WAIT_LOOK_MS {
+                looked = output::now();
+                links.drop_gone();
+                let now = links.carriers();
+                // A link that came up; or one that was up and gave no
+                // address, after a while.
+                open = now.len() == carriers.len()
+                    && now
+                        .iter()
+                        .zip(&carriers)
+                        .any(|(&now, &before)| now && !before)
+                    || now.contains(&true) && output::millis_since(tried) >= WAIT_RETRY_MS;
+                carriers = now;
+            }
+            if !open {
+                core::hint::spin_loop();
+                continue;
+            }
+            match Self::open(links, clock, handoff, options) {
+                Ok(network) => return Ok(network),
+                Err(error) => {
+                    output::arguments(format_args!("NETWORK still none: {error}\n"));
+                    refusal = error;
+                }
+            }
+            (tried, shown) = (output::now(), u64::MAX);
+            carriers = links.carriers();
         }
     }
 
@@ -878,6 +1067,8 @@ pub struct GuestNetwork {
     /// Reports since the host adapter's state was last logged for a guest
     /// that sends and receives nothing ([`Self::report`]).
     silent_reports: u32,
+    /// Reports while the guest's traffic flowed ([`Self::report_state_while_up`]).
+    state_reports: u32,
     /// The host adapter's carrier when last looked at, `None` before the
     /// first look ([`Self::carrier`]).
     carrier: Option<bool>,
@@ -897,7 +1088,35 @@ pub struct GuestNetwork {
     /// When the guest network opened (`output::now`), the DHCP window's
     /// clock.
     opened: u64,
+    /// What the guest's native Wi-Fi chip, when the board presents it, was
+    /// given of the host adapter and asked of it ([`Self::serve_wifi`]).
+    wifi: GuestWifi,
 }
+
+/// The host adapter's side of the guest's native Wi-Fi chip
+/// (`stela_soc::bcm4387::host`).
+#[derive(Default)]
+struct GuestWifi {
+    /// The adapter's scan count when its list was last copied, and the list.
+    generation: u64,
+    scan: Vec<stela_drivers::net::Scanned>,
+    /// What the chip asked of the adapter that waits for the host drivers.
+    commands: alloc::collections::VecDeque<stela_soc::bcm4387::host::HostCommand>,
+    /// What the adapter's latest join came to, until the chip is served.
+    join: Option<stela_drivers::net::Join>,
+    /// The board presents the chip.
+    native: bool,
+    /// Since when, in ms from the guest network's opening, the radio joins
+    /// the network macOS asked for last; none once that failed.
+    trying: Option<u64>,
+    /// The radio joins nothing ([`GuestNetwork::serve_radio`]).
+    held: bool,
+}
+
+/// How long the radio may take for a join macOS asked for while a cable
+/// carries its network: past the chip's own wait for it
+/// (`stela_soc::bcm4387::host::JOIN_WAIT_MS`).
+const RADIO_JOIN_MS: u64 = 20_000;
 
 /// Reports between two host adapter state lines while the guest receives
 /// nothing: one a minute at the ten-second report.
@@ -985,9 +1204,7 @@ pub(super) fn remember_networks<'a>(
 fn record(join: &stela_drivers::net::Join) -> Option<stela_boot_core::wifi_prompt::Record> {
     use stela_boot_core::wifi_prompt::{Cause, Record};
     use stela_drivers::net::Join;
-    let ssid = match join {
-        Join::Joined { ssid } | Join::WrongPassword { ssid } | Join::NotInRange { ssid } => ssid,
-    };
+    let ssid = join.ssid();
     let networks = NETWORKS.0.try_borrow().ok()?;
     let which = networks
         .iter()
@@ -997,6 +1214,9 @@ fn record(join: &stela_drivers::net::Join) -> Option<stela_boot_core::wifi_promp
         Join::Joined { .. } => Record::Joined(which),
         Join::WrongPassword { .. } => Record::Failed(which, Cause::Password),
         Join::NotInRange { .. } => Record::Failed(which, Cause::Range),
+        // Only a join macOS's own menu asked for fails so; the menu has no
+        // record of it.
+        Join::Failed { .. } => return None,
     })
 }
 
@@ -1016,71 +1236,173 @@ pub(super) fn set_receive_core(apic: u64) {
 /// the devices' lock: the rest wait in the adapter's ring.
 const RECEIVE_BURST: usize = 256;
 
-/// How long a Wi-Fi chip chosen for the guest network may take to name its
-/// station address: Intel's reads it from its NVM once its firmware is
-/// alive (2 s at most), which polling its link drives.
+/// How long a Wi-Fi chip chosen for a network may take to name its station
+/// address: Intel's reads it from its NVM once its firmware is alive (2 s
+/// at most), which polling its link drives.
 const STATION_WAIT_MILLIS: u64 = 10_000;
 
-/// Whether `link` has a usable unicast station address for the guest's USB
-/// Ethernet adapter, a Wi-Fi chip's link being driven up to
-/// [`STATION_WAIT_MILLIS`] for one. On a laptop with no cable and a Wi-Fi
-/// network configured, 0.6.1 gave macOS an Intel AX200's all-zero address,
-/// read before its firmware ran, and stopped at "Setting up the Mac's
-/// hardware" ("the USB Ethernet address must be a unicast address").
-fn station_address(link: &mut RootLink) -> bool {
+/// How often the station-address wait asks the adapter for its diagnostic,
+/// whose bring-up phase ends the wait early once it failed.
+const STATION_DIAGNOSTIC_MILLIS: u64 = 100;
+
+/// Whether `link` has a usable unicast station address, a Wi-Fi chip's link
+/// being driven up to [`STATION_WAIT_MILLIS`] for one, and stopped early
+/// once its bring-up says it failed; `who` begins each line it logs
+/// ("NETWORK" or "GUEST NETWORK"). The wait is here, where a network takes
+/// the adapter, not in its driver's attach, so starting the PC's devices
+/// never waits on a Wi-Fi chip's firmware (rqffael, PR #48). On a laptop
+/// with no cable and a Wi-Fi network configured, 0.6.1 gave macOS an Intel
+/// AX200's all-zero address, read before its firmware ran, and stopped at
+/// "Setting up the Mac's hardware" ("the USB Ethernet address must be a
+/// unicast address"); the host network's stack takes the address once, when
+/// it is made, so it waits too.
+fn station_address(link: &mut RootLink, who: &str) -> bool {
     if link.mac().is_valid() {
         return true;
     }
     let start = output::now();
     if link.device.wireless() {
+        let mut asked = start;
         while output::millis_since(start) < STATION_WAIT_MILLIS {
             let _ = link.carrier_now();
             if link.mac().is_valid() {
                 output::arguments(format_args!(
-                    "GUEST NETWORK adapter {} named its station address after {} ms\n",
+                    "{who} adapter {} named its station address after {} ms\n",
                     link.device.location(),
                     output::millis_since(start)
                 ));
+                // An Intel CNVi chip says how late its first poll came and
+                // what failed first, if it took more than one start.
+                if let Some(state) = Link::diagnostic(link)
+                    && state.contains("first_failure=")
+                {
+                    output::arguments(format_args!(
+                        "{who} adapter {} state: {state}\n",
+                        link.device.location()
+                    ));
+                }
                 return true;
+            }
+            if output::millis_since(asked) >= STATION_DIAGNOSTIC_MILLIS {
+                asked = output::now();
+                if link
+                    .diagnostic_now()
+                    .flatten()
+                    .is_some_and(|state| state.contains("phase=Failed"))
+                {
+                    break;
+                }
             }
             core::hint::spin_loop();
         }
     }
     output::arguments(format_args!(
-        "GUEST NETWORK adapter {} has no usable station address after {} ms: not given to macOS\n",
+        "{who} adapter {} has no usable station address after {} ms: not used\n",
         link.device.location(),
         output::millis_since(start)
     ));
+    if let Some(state) = Link::diagnostic(link) {
+        output::arguments(format_args!(
+            "{who} adapter {} state: {state}\n",
+            link.device.location()
+        ));
+    }
     false
+}
+
+/// The station address of macOS's port on a PC without an adapter: a
+/// locally administered one made from the Mac's `ecid`, so every start gives
+/// macOS the same port and it keeps its settings for it.
+pub(super) fn unplugged_station(ecid: Option<u64>) -> Mac {
+    let mixed = ecid
+        .unwrap_or(0x5374_616d_6268_61)
+        .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let [.., a, b, c, d, e] = mixed.to_be_bytes().map(|byte| byte);
+    Mac([0x02, a, b, c, d, e])
+}
+
+/// The USB network adapters `links` started while macOS runs: spares of its
+/// network, or let go where macOS was started without one.
+pub(super) fn arrived(network: Option<&mut GuestNetwork>, links: Vec<Adapter>, root: u64) {
+    match network {
+        Some(network) => links.into_iter().for_each(|link| network.add_spare(link)),
+        None => {
+            output::arguments(format_args!(
+                "GUEST NETWORK none in this start: a network adapter plugged in now is used from \
+                 the next one\n"
+            ));
+            in_loader_root(root, || drop(links));
+        }
+    }
 }
 
 impl GuestNetwork {
     /// The first adapter left in `links` with carrier now; else, with a
     /// Wi-Fi network configured or saved, the first Wi-Fi adapter; else the
-    /// first one left (`network_link::usable_guest_adapter`), among those
-    /// with a usable station address ([`station_address`]). The mount's own client, when it
+    /// first iPhone that has opened its tethering link (its carrier is down
+    /// until its first carrier answer; one plugged in only to charge never
+    /// opens it, and is neither preferred nor waited for); else the first
+    /// one left (`network_link::usable_guest_adapter`),
+    /// among those with a usable station address ([`station_address`]). The mount's own client, when it
     /// runs, has taken its adapter first ([`HostNetwork::open`]), so the
     /// guest never takes the only adapter with a cable from an install.
     /// `ssid` is the configured Wi-Fi network's name, hidden in what a Wi-Fi
     /// adapter's link says. The wired adapters left that can take the
     /// guest's station address are taken from `links` as spares
-    /// ([`Self::carrier`]); the rest stay there, to be stopped.
-    pub fn open(links: &mut Links, ssid: Option<&str>) -> Result<Self> {
+    /// ([`Self::carrier`]); the rest stay there, to be stopped. A Wi-Fi
+    /// chip that only scans (`scan_only`: no network was set, so macOS's own
+    /// Wi-Fi menu joins one) is taken as one with a network is: a wired
+    /// adapter with a link, waited for where needed
+    /// (`network_link::wired_wait`), comes first, and an empty port does
+    /// not, which left a laptop with one without a Wi-Fi menu.
+    pub fn open(links: &mut Links, ssid: Option<&str>, scan_only: bool) -> Result<Self> {
         if links.devices.is_empty() {
             return Err(refuse!(
                 "the guest network needs a host network adapter of its own; none is left"
             ));
         }
-        let carriers = links.carriers();
+        let mut carriers = links.carriers();
         let wireless: Vec<bool> = links
             .devices
             .iter()
             .map(|device| device.wireless())
             .collect();
+        // An iPhone only charging is not waited for: its link never comes.
+        let unawaited: Vec<bool> = links
+            .devices
+            .iter()
+            .map(|device| device.unawaited() || device.idle_phone())
+            .collect();
+        if scan_only && network_link::wired_wait(&carriers, &wireless, &unawaited) {
+            let start = output::now();
+            while !carriers.contains(&true)
+                && output::millis_since(start) < network_link::WIRED_WAIT_MS
+            {
+                core::hint::spin_loop();
+                carriers = links.carriers();
+            }
+            output::arguments(format_args!(
+                "GUEST NETWORK no Wi-Fi network set: {} after {} ms\n",
+                match carriers.contains(&true) {
+                    true => "a wired link came up, and macOS uses it",
+                    false => "no wired link, so macOS gets the Wi-Fi chip",
+                },
+                output::millis_since(start)
+            ));
+        }
+        // Only an iPhone that opened its tethering link is preferred: with
+        // tethering on for every boot, a phone plugged in to charge must
+        // not take macOS's network from an Ethernet port without a cable.
+        let iphone: Vec<bool> = links
+            .devices
+            .iter()
+            .map(|device| matches!(device, Adapter::UsbIphone(_)) && !device.idle_phone())
+            .collect();
         // A saved network counts as configured too: with no cable, macOS's
         // network goes to the Wi-Fi chip that joins it, where 0.6.1 gave it
         // the first adapter, an Ethernet port with no link.
-        let wifi_configured = ssid.is_some()
+        let wifi_configured = scan_only
+            || ssid.is_some()
             || NETWORKS
                 .0
                 .try_borrow()
@@ -1090,16 +1412,20 @@ impl GuestNetwork {
         // next is chosen; with none left, macOS starts without a network.
         let mut usable = alloc::vec![true; links.devices.len()];
         let link = loop {
-            let Some(index) =
-                network_link::usable_guest_adapter(&carriers, &wireless, &usable, wifi_configured)
-            else {
+            let Some(index) = network_link::usable_guest_adapter(
+                &carriers,
+                &wireless,
+                &iphone,
+                &usable,
+                wifi_configured,
+            ) else {
                 return Err(refuse!(
                     "the guest network needs a host network adapter with a station address; \
                      none left has one"
                 ));
             };
             let mut link = RootLink::new(links.devices.remove(index), links.root, ssid);
-            if station_address(&mut link) {
+            if station_address(&mut link, "GUEST NETWORK") {
                 break link;
             }
             links.devices.insert(index, link.into_device());
@@ -1114,7 +1440,6 @@ impl GuestNetwork {
             super::ident::Kind::Network,
             format_args!("{}", link.device.location()),
         );
-        let guest_mac = link.mac();
         let mut spares = Vec::new();
         let mut at = 0;
         while at < links.devices.len() {
@@ -1134,7 +1459,13 @@ impl GuestNetwork {
                 refused: false,
             });
         }
-        Ok(Self {
+        Ok(Self::over(link, spares))
+    }
+
+    /// The guest network over `link`, whose station address macOS gets.
+    fn over(link: RootLink, spares: Vec<Spare>) -> Self {
+        let guest_mac = link.mac();
+        Self {
             link,
             guest_mac,
             spares,
@@ -1148,6 +1479,7 @@ impl GuestNetwork {
             unsent: alloc::collections::VecDeque::new(),
             retargeted: false,
             silent_reports: 0,
+            state_reports: 0,
             carrier: None,
             carrier_checked: 0,
             longest_step: None,
@@ -1155,11 +1487,210 @@ impl GuestNetwork {
             facts_reports: 0,
             dhcp: Default::default(),
             opened: output::now(),
-        })
+            wifi: GuestWifi::default(),
+        }
     }
 
     pub fn mac(&self) -> Mac {
         self.guest_mac
+    }
+
+    /// Whether the host adapter is a Wi-Fi chip, which gives macOS its own
+    /// Wi-Fi hardware by default (`stela_boot_core::wifi_native`).
+    pub fn wireless(&self) -> bool {
+        self.link.device.wireless()
+    }
+
+    /// The guest network of a PC whose start found no adapter for it: macOS
+    /// sees an Ethernet port with no cable, at `mac`, which a phone's USB
+    /// tethering or a USB adapter started later carries
+    /// ([`Self::add_spare`]). Without it such a boot had no network at all
+    /// until the next one, whatever was plugged in.
+    pub fn unplugged(mac: Mac, root: u64) -> Self {
+        output::arguments(format_args!(
+            "GUEST NETWORK macOS has an Ethernet port with no link: a phone's USB tethering turned \
+             on while macOS runs connects it\n"
+        ));
+        Self::over(
+            RootLink::new(Adapter::Absent(Absent(mac)), root, None),
+            Vec::new(),
+        )
+    }
+
+    /// Whether the PC has no network adapter at all ([`Self::unplugged`]).
+    pub fn absent(&self) -> bool {
+        matches!(*self.link.device, Adapter::Absent(_)) && self.spares.is_empty()
+    }
+
+    /// A USB network adapter that started while macOS runs becomes a spare:
+    /// macOS moves to it once its own adapter has no link
+    /// ([`Self::carrier`]), and stays on it while it has one.
+    pub fn add_spare(&mut self, device: Adapter) {
+        let link = RootLink::new(device, self.link.root, None);
+        if !link.device.adopts_station() {
+            output::arguments(format_args!(
+                "GUEST NETWORK adapter {} cannot take macOS's network address: it is used from the \
+                 next start\n",
+                link.device.location()
+            ));
+            return;
+        }
+        output::arguments(format_args!(
+            "GUEST NETWORK adapter {} joined while macOS runs: macOS moves to it while its own has \
+             no link\n",
+            link.device.location()
+        ));
+        self.spares.push(Spare {
+            link,
+            up_since: None,
+            refused: false,
+        });
+    }
+
+    /// Serve the guest's native Wi-Fi chip, when the board presents it,
+    /// from the host adapter (`AppleDevices::wlan_serve`): its address,
+    /// link, association and scan list, the list copied only when a new
+    /// scan ended. What the chip asks of the adapter is carried out here,
+    /// in order, each waiting while another processor is inside the host
+    /// drivers.
+    pub fn serve_wifi(&mut self, devices: &mut AppleDevices) {
+        use stela_soc::bcm4387::host::{HostCommand, HostView};
+        if !devices.wlan_present() {
+            return;
+        }
+        self.wifi.native = true;
+        let device = match self.radio() {
+            Some(spare) => &self.spares[spare].link.device,
+            None => &self.link.device,
+        };
+        let generation = device.scan_generation();
+        if generation != self.wifi.generation {
+            self.wifi.generation = generation;
+            self.wifi.scan = device.scan_results();
+        }
+        let association = device.association();
+        let join = self.wifi.join.take();
+        let view_ms = output::millis_since(self.opened);
+        let view = HostView {
+            now_ms: view_ms,
+            station: self.guest_mac.0,
+            carrier: self.carrier == Some(true),
+            association: association.as_ref(),
+            scan_generation: generation,
+            scan: &self.wifi.scan,
+            join: join.as_ref(),
+            guest_alive: self.up == Some(true),
+            driver_crashes: super::DRIVER_CRASHES.load(core::sync::atomic::Ordering::Relaxed),
+        };
+        self.wifi.commands.extend(devices.wlan_serve(&view));
+        let radio = self.radio();
+        let link = match radio {
+            Some(spare) => &mut self.spares[spare].link,
+            None => &mut self.link,
+        };
+        while let Some(command) = self.wifi.commands.front() {
+            let done = match command {
+                HostCommand::Scan => link.request_scan_now().is_some(),
+                HostCommand::Join { ssid, secret } => {
+                    match link.join_network_now(ssid, secret.clone()) {
+                        Some(taken) => {
+                            output::arguments(format_args!(
+                                "GUEST NETWORK macOS's Wi-Fi menu asked host adapter {} to join a \
+                                 network: {}\n",
+                                link.device.location(),
+                                match (taken, radio) {
+                                    (true, None) => "joining",
+                                    (true, Some(_)) => "joining, the cable in use until it has",
+                                    (false, _) => "refused",
+                                }
+                            ));
+                            self.wifi.trying = taken.then_some(view_ms);
+                            // An adapter that joins nothing, a wired one
+                            // macOS moved to, says so at once.
+                            if !taken {
+                                self.wifi.join =
+                                    Some(stela_drivers::net::Join::Failed { ssid: ssid.clone() });
+                            }
+                            true
+                        }
+                        None => false,
+                    }
+                }
+            };
+            if !done {
+                break;
+            }
+            self.wifi.commands.pop_front();
+        }
+    }
+
+    /// The spare that is macOS's Wi-Fi radio while a wired adapter carries
+    /// macOS's network: the Wi-Fi chip that was its adapter, the only one
+    /// among the spares ([`Self::open`] keeps wired ones). Not told by its
+    /// address, which an Intel chip lacks while its firmware restarts.
+    fn radio(&self) -> Option<usize> {
+        if self.wireless() {
+            return None;
+        }
+        self.spares
+            .iter()
+            .position(|spare| spare.link.device.wireless())
+    }
+
+    /// Serve macOS's Wi-Fi radio while a wired adapter carries its network
+    /// ([`Self::radio`]), so macOS's Wi-Fi menu lists networks and joins one
+    /// with a cable in too, where it listed none and refused every join. The
+    /// radio only scans, the cable having its address, but for a join macOS
+    /// asked for: once that is up, macOS's network moves to the radio, and
+    /// the cable carries it until then.
+    fn serve_radio(&mut self) {
+        let Some(index) = self.radio() else {
+            if self.wifi.held && self.link.hold_joins_now(false).is_some() {
+                self.wifi.held = false;
+            }
+            return;
+        };
+        let now = output::millis_since(self.opened);
+        let trying = self
+            .wifi
+            .trying
+            .is_some_and(|since| now < since.saturating_add(RADIO_JOIN_MS));
+        let link = &mut self.spares[index].link;
+        if self.wifi.held == trying {
+            if link.hold_joins_now(!trying).is_none() {
+                return;
+            }
+            self.wifi.held = !trying;
+        }
+        let Some(up) = link.carrier_now() else {
+            return;
+        };
+        for notice in link.notices_now().unwrap_or_default() {
+            output::arguments(format_args!("HOST Wi-Fi NOTICE {notice}\n"));
+        }
+        if let Some(Some(join)) = link.join_now() {
+            if let Some(record) = record(&join) {
+                output::arguments(format_args!("{}", record.line()));
+            }
+            if !matches!(join, stela_drivers::net::Join::Joined { .. }) {
+                self.wifi.trying = None;
+            }
+            self.wifi.join = Some(join);
+        }
+        if up && trying && self.wifi.trying.is_some() {
+            self.take_spare(index, now, "macOS joined a Wi-Fi network there");
+        }
+    }
+
+    /// The host adapter's carrier at its last look ([`Self::carrier`]).
+    pub fn last_carrier(&self) -> Option<bool> {
+        self.carrier
+    }
+
+    /// Whether previously dequeued outbound frames are still waiting to be
+    /// handed to the host adapter.
+    pub fn has_unsent(&self) -> bool {
+        !self.unsent.is_empty()
     }
 
     /// The host adapter's carrier, looked at once per [`CARRIER_MILLIS`],
@@ -1172,16 +1703,24 @@ impl GuestNetwork {
     /// between looks, or while another processor is inside the host
     /// drivers.
     pub fn carrier(&mut self) -> Option<bool> {
+        if self.wifi.native {
+            self.serve_radio();
+        }
         if self.carrier.is_some() && output::millis_since(self.carrier_checked) < CARRIER_MILLIS {
             return None;
         }
         let carrier = self.link.carrier_now()?;
         self.carrier_checked = output::now();
         let now = output::millis_since(self.opened);
-        if self.carrier.replace(carrier) != Some(carrier) {
+        let before = self.carrier.replace(carrier);
+        if before != Some(carrier) {
             if carrier {
                 self.up_since = Some(now);
                 self.down_since = None;
+                // A PC that started without an adapter has one now.
+                if let Ok(mut absent) = ABSENT.0.try_borrow_mut() {
+                    *absent = None;
+                }
             } else {
                 self.up_since = None;
                 self.down_since.get_or_insert(now);
@@ -1200,6 +1739,17 @@ impl GuestNetwork {
                 self.link.device.location(),
                 if carrier { "up" } else { "down" }
             ));
+            // An I219's rings and counters as its link went
+            // (`Adapter::states_while_up`).
+            if before == Some(true)
+                && self.link.device.states_while_up()
+                && let Some(Some(state)) = self.link.diagnostic_now()
+            {
+                output::arguments(format_args!(
+                    "GUEST NETWORK host adapter {} at link down: {state}\n",
+                    self.link.device.location()
+                ));
+            }
         }
         // The next boot's menu leaves its Wi-Fi page closed after a boot
         // whose wired network was up (`wifi_prompt`): once its link held,
@@ -1213,11 +1763,17 @@ impl GuestNetwork {
             let line = stela_boot_core::wifi_prompt::Record::Wired.line();
             output::arguments(format_args!("{line}"));
         }
+        // The Wi-Fi keeper's notices: each stage and failure, once.
+        for notice in self.link.notices_now().unwrap_or_default() {
+            output::arguments(format_args!("HOST Wi-Fi NOTICE {notice}\n"));
+        }
         // What a Wi-Fi join came to, for the next boot's menu.
-        if let Some(Some(join)) = self.link.join_now()
-            && let Some(record) = record(&join)
-        {
-            output::arguments(format_args!("{}", record.line()));
+        if let Some(Some(join)) = self.link.join_now() {
+            if let Some(record) = record(&join) {
+                output::arguments(format_args!("{}", record.line()));
+            }
+            // The guest's native Wi-Fi chip hears it too.
+            self.wifi.join = Some(join);
         }
         if !carrier && self.move_to_spare(now) {
             // The new adapter's carrier is looked at, and logged, next.
@@ -1229,8 +1785,26 @@ impl GuestNetwork {
     /// While the host adapter has no carrier, each spare's, and macOS moved
     /// to the first whose link held once the adapter's has been down long
     /// enough (`network_link::guest_switch`): the spare takes the guest's
-    /// station address and the adapter becomes a spare. Whether it moved.
+    /// station address and the adapter becomes a spare. With no link on any,
+    /// macOS's native Wi-Fi gets its radio back (`network_link::wifi_home`),
+    /// whose address the guest has had all along. Whether it moved.
     fn move_to_spare(&mut self, now: u64) -> bool {
+        // A phone unplugged, or whose tethering was turned off and on, is
+        // another device the next time: the one that left is let go.
+        let mut at = 0;
+        while at < self.spares.len() {
+            match self.spares[at].link.gone_now() {
+                None => return false,
+                Some(false) => at += 1,
+                Some(true) => {
+                    let spare = self.spares.remove(at);
+                    output::arguments(format_args!(
+                        "GUEST NETWORK spare adapter {} left\n",
+                        spare.link.device.location()
+                    ));
+                }
+            }
+        }
         for spare in self.spares.iter_mut().filter(|spare| !spare.refused) {
             let Some(up) = spare.link.carrier_now() else {
                 return false;
@@ -1245,11 +1819,28 @@ impl GuestNetwork {
             .iter()
             .map(|spare| spare.up_since.filter(|_| !spare.refused))
             .collect();
-        let Some(index) = network_link::guest_switch(now, self.down_since, &since) else {
+        let switch = network_link::guest_switch(now, self.down_since, &since);
+        let home = || {
+            let wireless: Vec<bool> = self
+                .spares
+                .iter()
+                .map(|spare| {
+                    spare.link.device.wireless() && spare.link.device.mac() == self.guest_mac
+                })
+                .collect();
+            let here = !self.wifi.native || self.wireless();
+            network_link::wifi_home(now, self.down_since, here, &wireless)
+        };
+        let Some(index) = switch.or_else(home) else {
             return false;
         };
         let spare = &mut self.spares[index];
-        match spare.link.adopt_now(self.guest_mac) {
+        // A chip whose own address the guest has needs none written.
+        let adopted = match spare.link.device.mac() == self.guest_mac {
+            true => Some(true),
+            false => spare.link.adopt_now(self.guest_mac),
+        };
+        match adopted {
             Some(true) => {}
             Some(false) => {
                 spare.refused = true;
@@ -1264,10 +1855,17 @@ impl GuestNetwork {
         }
         let held = since[index].map_or(0, |up| now.saturating_sub(up));
         let down = self.down_since.map_or(0, |down| now.saturating_sub(down));
+        let why = format!("no link there for {down} ms, a link here for {held} ms");
+        self.take_spare(index, now, &why);
+        true
+    }
+
+    /// Spare `index` becomes macOS's host adapter, and that a spare.
+    fn take_spare(&mut self, index: usize, now: u64, why: &str) {
         let spare = self.spares.remove(index);
         let old = core::mem::replace(&mut self.link, spare.link);
         output::arguments(format_args!(
-            "GUEST NETWORK moved to host adapter {} from {}: no link there for {down} ms, a link here for {held} ms\n",
+            "GUEST NETWORK moved to host adapter {} from {}: {why}\n",
             self.link.device.location(),
             old.device.location()
         ));
@@ -1288,7 +1886,6 @@ impl GuestNetwork {
         self.wired_recorded = false;
         self.longest_step = None;
         self.retargeted = false;
-        true
     }
 
     /// Report the guest's link state as `status` gives it.
@@ -1394,6 +1991,7 @@ impl GuestNetwork {
             "gave the guest no frame"
         } else {
             self.silent_reports = 0;
+            self.report_state_while_up();
             return;
         };
         if self.silent_reports.is_multiple_of(SILENT_REPORTS)
@@ -1402,6 +2000,26 @@ impl GuestNetwork {
             output::arguments(format_args!("GUEST NETWORK host adapter {what}: {state}\n"));
         }
         self.silent_reports = self.silent_reports.wrapping_add(1);
+    }
+
+    /// While the guest's traffic flows, the state line of an adapter that
+    /// gives it then (`Adapter::states_while_up`, an I219) once a minute:
+    /// its rings' heads and tails, the sent frames written back with a
+    /// collision or underrun flag, and the MAC's counts since the last line,
+    /// so a slow, lossy link tells frames that failed on send from frames
+    /// the network lost.
+    fn report_state_while_up(&mut self) {
+        if !self.link.device.states_while_up() {
+            return;
+        }
+        let due = self.state_reports.is_multiple_of(SILENT_REPORTS);
+        self.state_reports = self.state_reports.wrapping_add(1);
+        if due && let Some(Some(state)) = self.link.diagnostic_now() {
+            output::arguments(format_args!(
+                "GUEST NETWORK host adapter {} state: {state}\n",
+                self.link.device.location()
+            ));
+        }
     }
 
     /// Read frames from the host adapter while the guest's receive queue

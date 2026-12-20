@@ -62,7 +62,7 @@ fn print_stack() {
 /// `stack`'s page reads from `stack` on.
 pub(crate) unsafe fn print_stack_at(stack: *const u64) {
     const SHOWN: usize = 32;
-    let _ = write!(Serial, "STELA STACK");
+    let _ = write!(Serial, "STAMBHA STACK");
     // SAFETY: the caller's.
     for offset in unsafe { image_offsets(stack) }.take(SHOWN) {
         let _ = write!(Serial, " {offset:#x}");
@@ -190,6 +190,13 @@ impl core::fmt::Display for Callers {
 /// message names it.
 struct Failed(Option<stela_boot_core::heap::Failure>);
 
+/// The boot's first allocation that found no memory, for a stop that may
+/// have followed from it: C code that does not look for a null pointer
+/// faults on it. Nothing where every allocation was met.
+pub(crate) fn allocation_failure() -> impl core::fmt::Display {
+    Failed(crate::ALLOCATOR.first_failure())
+}
+
 impl core::fmt::Display for Failed {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let Some(failure) = self.0 else {
@@ -233,13 +240,13 @@ pub(crate) fn panic(info: &PanicInfo<'_>) -> ! {
             Some(at) => {
                 let _ = writeln!(
                     Serial,
-                    "\nSTELA PANIC at {}:{}: {message}",
+                    "\nSTAMBHA PANIC at {}:{}: {message}",
                     at.file(),
                     at.line()
                 );
             }
             None => {
-                let _ = writeln!(Serial, "\nSTELA PANIC: {message}");
+                let _ = writeln!(Serial, "\nSTAMBHA PANIC: {message}");
             }
         }
         print_stack();
@@ -249,7 +256,7 @@ pub(crate) fn panic(info: &PanicInfo<'_>) -> ! {
         // and takes the output's locks: where the panic was inside them it
         // panics again or never returns, so the port gets its stop line
         // first and its report stands.
-        let _ = writeln!(Serial, "STELA STOPPED code=0x11; power off to continue");
+        let _ = writeln!(Serial, "STAMBHA STOPPED code=0x11; power off to continue");
         SHOWING.store(true, Ordering::Release);
         let stack: *const u64;
         // SAFETY: reads the stack pointer.

@@ -366,8 +366,8 @@ impl Device<'_> {
                 }
                 // The command header, then the 20-byte body's rest.
                 let mut frame = bytes[24..].to_vec();
-                if frame[0] & 0x88 == 0x88 {
-                    // The dword pad after the QoS header.
+                if bytes[7] & 0x20 != 0 {
+                    // `TX_CMD_OFFLD_PAD`: the dword pad after the QoS header.
                     frame.drain(26..28);
                 }
                 match u16::from_le_bytes([frame[0], frame[1]]) & 0xfc {
@@ -707,8 +707,10 @@ fn setup_station<'n>(
         &native.state,
         &native.drops,
     );
-    event(&native.state, 1);
-    boot.poll().unwrap();
+    if !native.unpolled {
+        event(&native.state, 1);
+        boot.poll().unwrap();
+    }
     let mut alive = rx_packet(1, 0xcafe, 0);
     set_sku(&mut alive, [0; 3]);
     let mut device = Device {
@@ -737,7 +739,9 @@ fn setup_station<'n>(
         holds_link_scan: false,
         notify_country_on_scan: false,
     };
-    device.inject(&boot, &alive);
+    if !native.unpolled {
+        device.inject(&boot, &alive);
+    }
     let inputs = Inputs {
         firmware: catalog,
         observations: Observations::default(),
@@ -1147,6 +1151,48 @@ fn a_leaving_station_tells_its_ap_before_its_station_goes() {
     // Protected or not, its reason survives.
     assert_eq!(farewell[24..26], [3, 0]);
     assert!(device.commands[commands..].contains(&(3, 0x0c)));
+}
+
+#[test]
+fn a_leaving_station_is_disassociated_in_firmware_before_its_ap_goes() {
+    if crate::test_process::isolate_model() {
+        return;
+    }
+    let native = Native::default();
+    let (mut wifi, mut device) = connect(&native, false);
+    assert_eq!(word(device.macs.last().unwrap(), 36), 1);
+    let commands = device.commands.len();
+    wifi.radio_mut().deauthenticate(3).unwrap();
+    let left = run(&mut wifi, &mut device, |wifi, _, _| {
+        wifi.radio().stage() == Standing::Idle
+    });
+    assert!(left, "{:?}", wifi.radio().error());
+    // Linux's order: the queues, the MAC and its smart FIFO, the station, then
+    // the link and the power update, which firmware 77 checks the station of.
+    let order: Vec<_> = device.commands[commands..]
+        .iter()
+        .copied()
+        .filter(|command| {
+            [(5, 0x17), (3, 8), (1, 0xd1), (3, 0x0c), (3, 9), (1, 0xa9)].contains(command)
+        })
+        .collect();
+    assert_eq!(
+        order,
+        [
+            (5, 0x17),
+            (3, 8),
+            (1, 0xd1),
+            (3, 0x0c),
+            (3, 9),
+            (1, 0xa9),
+            (3, 9),
+            (3, 9)
+        ]
+    );
+    let mac = device.macs.last().unwrap();
+    assert_eq!(word(mac, 4), 2, "modified");
+    assert_eq!(word(mac, 36), 0, "not associated");
+    assert_eq!(word(mac, 40), 0, "no association ID");
 }
 
 #[test]
@@ -1800,6 +1846,32 @@ fn frames_that_wait_together_leave_as_an_amsdu_the_firmware_allows() {
     let sequence = |frame: &[u8]| u16::from_le_bytes([frame[22], frame[23]]) >> 4;
     assert_eq!(sequence(&device.air[sent + 1]), sequence(aggregate) + 1);
     assert_eq!(device.air[sent + 1][24] & 0x80, 0);
+}
+
+#[test]
+fn a_burst_past_what_a_tid_holds_waits_instead_of_losing_its_oldest() {
+    if crate::test_process::isolate_model() {
+        return;
+    }
+    let native = Native::default();
+    let (mut wifi, mut device) = connect(&native, true);
+    let frame = |n: u8| [&[9; 6][..], &LOCAL, &[8, 0], &[0x45], &[0; 50], &[n]].concat();
+    // The first frame adds TID 0's queue.
+    wifi.transmit(&frame(255)).unwrap();
+    settle(&mut wifi, &mut device);
+    let sent = device.air.len();
+    for n in 0..64 {
+        wifi.transmit(&frame(n)).unwrap();
+    }
+    assert_eq!(wifi.transmit(&frame(64)), Err(crate::LinkError::Busy));
+    settle(&mut wifi, &mut device);
+    wifi.transmit(&frame(64)).unwrap();
+    settle(&mut wifi, &mut device);
+    let last: Vec<u8> = device.air[sent..]
+        .iter()
+        .map(|frame| *frame.last().unwrap())
+        .collect();
+    assert_eq!(last, (0..=64).collect::<Vec<u8>>());
 }
 
 #[test]
@@ -3250,4 +3322,105 @@ fn reset_access_refusal_retains_stopped_owner_and_never_boots_or_retries() {
     drop(wifi);
     assert!(Arc::strong_count(&native.drops) < retained_owners);
     assert!(native.drops.load(Ordering::Relaxed) > drops);
+}
+
+/// A station attach handed over 11 s before its first poll, as lecionder's
+/// AX201 was, with the ALIVE interrupt waiting or not.
+fn late_station<'n>(
+    native: &'n Native,
+    interrupt: bool,
+) -> (Station<Model, ClockBios>, Device<'n>) {
+    let secret = Secret::Psk(Zeroizing::new([0; 32]));
+    let (wifi, device) = setup_station(
+        native,
+        Some(*b"US"),
+        vec![b"test"],
+        0,
+        OPEN,
+        false,
+        &[],
+        None,
+        &RSN,
+        None,
+        secret,
+        false,
+    );
+    crate::test_clock::advance(MODEL_CLOCK, 11_000_000);
+    if interrupt {
+        event(&native.state, 1);
+    }
+    (wifi, device)
+}
+
+/// [`setup_station`]'s clock.
+const MODEL_CLOCK: Clock = Clock {
+    ticks_per_microsecond: 1_000_000,
+};
+
+#[test]
+fn a_first_poll_long_after_attach_still_waits_for_alive() {
+    if crate::test_process::isolate_model() {
+        return;
+    }
+    let _clock = crate::test_clock::virtualize();
+    let native = Native {
+        unpolled: true,
+        ..Native::default()
+    };
+    let (mut wifi, mut device) = late_station(&native, true);
+    wifi.carrier();
+    assert_eq!(wifi.radio().error(), None);
+    assert_eq!(wifi.radio().phase(), Phase::Booting);
+    let stopped = |op: &Op| matches!(op, Op::Write(0x20, _));
+    assert!(!native.state.lock().unwrap().ops.iter().any(stopped));
+    // The first poll gave firmware its buffers; ALIVE arrives in one.
+    let mut alive = rx_packet(1, 0xcafe, 0);
+    set_sku(&mut alive, [0; 3]);
+    device.inject(wifi.radio().rom().unwrap(), &alive);
+    for _ in 0..600 {
+        wifi.carrier();
+        if wifi.radio().phase() == Phase::AuthenticationRequired {
+            assert_eq!(wifi.radio().address(), Mac(LOCAL));
+            assert!(!native.state.lock().unwrap().ops.iter().any(stopped));
+            return;
+        }
+        device.respond(wifi.radio().rom().unwrap());
+    }
+    panic!("{:?} {:?}", wifi.radio().phase(), wifi.radio().error());
+}
+
+#[test]
+fn a_silent_function_boots_again_and_its_first_failure_stays_named() {
+    if crate::test_process::isolate_model() {
+        return;
+    }
+    let _clock = crate::test_clock::virtualize();
+    let native = Native {
+        unpolled: true,
+        ..Native::default()
+    };
+    let (mut wifi, _device) = late_station(&native, false);
+    wifi.radio_mut().assume_cnvi_bring_up();
+    wifi.carrier();
+    assert!(wifi.diagnostic().unwrap().ends_with("first_failure=none"));
+    crate::test_clock::advance(MODEL_CLOCK, 2_000_000);
+    // The stopped function's HPM_DEBUG does not read.
+    native
+        .state
+        .lock()
+        .unwrap()
+        .registers
+        .insert(0x450, 0xa5a5_a5a0);
+    wifi.carrier();
+    assert_eq!(wifi.radio().error(), None);
+    assert_eq!(wifi.radio().phase(), Phase::Booting);
+    let state = wifi.diagnostic().unwrap();
+    for part in [
+        "restarts=1",
+        "first_poll_ms=11",
+        "first_failure=[stage=rom error=Timeout(\"ALIVE\") register=none gp_cntrl=0x",
+        "hw_rev=0x00000340 rf_id=0x0010a000 alive_interrupt=false vector=false after_ms=13",
+    ] {
+        assert!(state.contains(part), "{part}: {state}");
+    }
 }

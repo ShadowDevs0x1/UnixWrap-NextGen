@@ -41,10 +41,13 @@
 //! and reaches the guest as its absolute pointer's position, with the
 //! mouse's first three buttons ([`HostInput::host_cursor`]), so the display
 //! can show the pointer where the host's is (`stela_soc::dcp::host_cursor`).
+//! With `--trackpad` too, one finger alone on a touchpad moves it the same
+//! way, the guest's trackpad getting that finger's taps alone.
 use super::storage::{Inputs, RestoreRoot};
 use crate::output;
 use alloc::vec::Vec;
 use stela_boot_core::input_pace::{self, Plan, Spread};
+use stela_boot_core::keyboard_leds;
 use stela_boot_core::options::GuestTrackpad;
 use stela_drivers::input::{HeldInputs, Input, InputDevice, multitouch::Surface};
 use stela_soc::dcp::host_cursor;
@@ -71,7 +74,9 @@ const _: () = assert!(
 struct Reported {
     /// The device's identity while it is read ([`HeldInputs`]).
     id: u64,
-    failed: bool,
+    /// The polling failures logged, each once, [`NAMED_FAILURES`] at most:
+    /// an i8042 key no usage stands for fails with its scan code.
+    failures: Vec<alloc::string::String>,
     leds: bool,
     /// The device's last polling failure, for the line that says why it
     /// stopped when the device holds no cause of its own.
@@ -114,6 +119,8 @@ struct Times {
     gap: Spread,
 }
 
+/// The different polling failures of one device the log names.
+const NAMED_FAILURES: usize = 8;
 /// How often the input devices' poll times are reported.
 const TIMES_SECONDS: u64 = 10;
 
@@ -127,6 +134,8 @@ pub struct HostInput {
     leds: Option<u8>,
     /// The guest's keyboard LEDs as the last delivery found them.
     wanted_leds: Option<u8>,
+    /// When they are looked at with no input to deliver.
+    leds_watch: keyboard_leds::Watch,
     /// The counter at the last poll-time report.
     reported_times: u64,
     /// The polls' waits for the host drivers' lock across turns.
@@ -150,6 +159,8 @@ pub struct HostInput {
     /// `--host-cursor on`: mouse motion made the guest's absolute pointer's
     /// position ([`Self::host_cursor`]).
     pointer: host_cursor::Pointer,
+    /// macOS's pointer settings as last logged.
+    settings: host_cursor::Settings,
 }
 
 impl HostInput {
@@ -175,6 +186,7 @@ impl HostInput {
             refused: false,
             leds: None,
             wanted_leds: None,
+            leds_watch: keyboard_leds::Watch::default(),
             reported_times: 0,
             waits: input_pace::Waits::default(),
             held: HeldInputs::new(),
@@ -184,6 +196,7 @@ impl HostInput {
             trackpad_seen: trackpad::Counters::default(),
             trackpad_reported: 0,
             pointer: host_cursor::Pointer::default(),
+            settings: host_cursor::Settings::default(),
         }
     }
 
@@ -191,8 +204,18 @@ impl HostInput {
     /// at TSC `now` into the guest's absolute pointer's, at the host's
     /// position ([`host_cursor::Pointer::convert`]); otherwise leave them.
     pub fn host_cursor(&mut self, inputs: &mut Vec<Input>, now: u64, tsc_hz: u64) {
+        host_cursor::HOST_CURSOR.tap_waiting(trackpad::tap_waiting());
+        host_cursor::HOST_CURSOR.buttons_waiting(stela_soc::usb::hid::buttons_waiting());
         self.pointer
             .convert(&host_cursor::HOST_CURSOR, inputs, now, tsc_hz);
+        for click in self.pointer.take_clicks() {
+            output::arguments(format_args!("CLICK {click}\n"));
+        }
+        let settings = host_cursor::HOST_CURSOR.settings();
+        if settings != self.settings {
+            self.settings = settings;
+            output::arguments(format_args!("POINTER SETTINGS of macOS: {settings}\n"));
+        }
     }
 
     /// `--trackpad`: switch every precision touchpad to frames mode, now
@@ -205,6 +228,9 @@ impl HostInput {
             surface = surface.or(frames(device));
         }
         self.trackpad_surface = surface.is_some();
+        if let Some(surface) = surface {
+            self.pointer.set_surface(surface);
+        }
         let identity = match kind {
             GuestTrackpad::Mt2 => Identity::MagicTrackpad2,
             GuestTrackpad::Builtin => Identity::Builtin,
@@ -245,6 +271,7 @@ impl HostInput {
                         Millimetres(surface)
                     ));
                     self.new_surface = Some(surface);
+                    self.pointer.set_surface(surface);
                 }
             }
         }
@@ -280,9 +307,24 @@ impl HostInput {
             self.deliver(devices, input);
         }
         self.wanted_leds = devices.keyboard_leds();
+        self.leds_watch
+            .delivered(super::host::fresh_counter(), super::host::COUNTER_HZ);
         if self.touch_frames {
             self.report_trackpad(devices);
         }
+    }
+
+    /// Whether a turn that delivered no input should still look at the
+    /// guest's keyboard LEDs ([`Self::note_leds`]): for a while after the
+    /// last delivery, as the guest sets them after it took the key.
+    pub fn leds_due(&mut self) -> bool {
+        self.leds_watch
+            .due(super::host::fresh_counter(), super::host::COUNTER_HZ)
+    }
+
+    /// Note the guest's keyboard LEDs for the next read to send.
+    pub fn note_leds(&mut self, devices: &AppleDevices) {
+        self.wanted_leds = devices.keyboard_leds();
     }
 
     /// `TRACKPAD` lines: each of the guest trackpad's trace entries, and
@@ -334,6 +376,7 @@ impl HostInput {
             && self.leds != Some(leds)
         {
             self.leds = Some(leds);
+            output::arguments(format_args!("{}", keyboard_leds::line(leds)));
             #[cfg(feature = "diagnostics")]
             {
                 turn.led_changed = true;
@@ -442,8 +485,9 @@ impl HostInput {
             }
             if let Err(error) = polled {
                 let error = alloc::format!("{error}");
-                if !core::mem::replace(&mut reported.failed, true) {
+                if reported.failures.len() < NAMED_FAILURES && !reported.failures.contains(&error) {
                     output::arguments(format_args!("INPUT {}: {error}\n", device.name()));
+                    reported.failures.push(error.clone());
                 }
                 reported.last_failure = Some(error);
             }
@@ -508,6 +552,33 @@ impl HostInput {
             }
         }
         output::arguments(format_args!("{line}\n"));
+        self.report_touch();
+    }
+
+    /// `TOUCH` line: what one and more fingers on the touchpads came to
+    /// since the last report, with the host cursor and `--trackpad`; none
+    /// while they were not touched ([`host_cursor::TouchCounts`]).
+    fn report_touch(&mut self) {
+        let t = self.pointer.touch_counts();
+        if t.frames == 0 {
+            return;
+        }
+        output::arguments(format_args!(
+            "TOUCH frames={} most_fingers={} taps={} flicks={} clicks={} two_finger_clicks={} \
+             gestures={} handovers={} rests={} palms={} lost={} longest_gap_ms={}\n",
+            t.frames,
+            t.most,
+            t.taps,
+            t.flicks,
+            t.clicks,
+            t.pad_clicks,
+            t.gestures,
+            t.handovers,
+            t.rests,
+            t.palms,
+            t.lost,
+            t.longest_gap_us / 1000,
+        ));
     }
 
     /// Report and drop every device that stopped, appending to `pending` a

@@ -7,12 +7,16 @@ Run Apple-silicon macOS on an x86-64 PC. UnixWrap NextGen is based on
 > Experimental and slow. Expect it to fail on hardware nobody has tried. If it
 > does, send your boot log (see [Logs](#logs)).
 
-## What UnixWrap NextGen adds
+## What this build is
+
+UnixWrap NextGen is **Stambha 0.6.7 (beta 1)** with UnixWrap's own startup
+screens kept on top of it.
 
 | Area | What it does |
 |---|---|
-| **Intel graphics (i915)** | Linux's `i915` driver, built unchanged, drives Intel integrated and Arc GPUs from Skylake on (graphics IP 9 to 12.71). `xe` binds what i915 does not hold. |
-| **Lower RAM minimum** | An 8 GB PC with an integrated GPU has about 6.5 GiB free after the firmware and the GPU take their share. The guest minimum is now 2.75 GiB (`GUEST_MINIMUM`), used only when the normal 3 GiB floor does not fit. See [Memory](#memory). |
+| **OpenCanopy boot picker** | The startup menu is drawn in OpenCore's OpenCanopy look when a theme is on the USB (`install-theme.sh`, `canopy.cfg`); without a theme it keeps the plain list. See [Boot picker and verbose screen](#boot-picker-and-verbose-screen). |
+| **macOS verbose boot screen** | Once an entry is chosen, the screen is Stela's own steps in white on black, then macOS's own `-v` console full screen. `verbose=0` in `canopy.cfg` turns it off. |
+| **Stambha 0.6.7 core** | Everything else is 0.6.7: the memory planner that boots an 8 GB PC with integrated graphics, the larger and re-tuned integrated-GPU pool, macOS's own Wi-Fi, sound and Bluetooth, laptop support and the 0.6.x fixes. |
 
 ## Intel GPU support
 
@@ -34,8 +38,7 @@ iGPUs stopping at "Starting the GPU"; if yours does, send the log.
 
 Pieces: `crates/stela-driver-gpu/{build/i915.rs, build/i915_tables.rs,
 src/i915.rs, src/intel_stolen.rs, src/anv.rs}`, the Linux patch series in
-`third_party/patches/linux` (237 patches, written against Linux v7.2.11 and
-v7.2.12), and each driver's firmware part in `crates/stela-boot`. The
+`third_party/patches/linux`, and each driver's firmware part in `crates/stela-boot`. The
 generated device tables are read from Linux's own `i915_pci.c` and
 `pciids.h`, so they are Linux's, not a copy.
 
@@ -43,14 +46,14 @@ generated device tables are read from Linux's own `i915_pci.c` and
 
 | Part | Requirement |
 |---|---|
-| CPU | Intel or AMD x86-64-v2 (Intel Nehalem, AMD Bulldozer or newer). |
-| Memory | 8 GB. With an integrated GPU, about 6.25 to 6.7 GiB must be free (depends on core count). |
+| CPU | Intel or AMD x86-64-v2 or newer (Intel Nehalem, AMD Bulldozer). AVX2 and AVX-512 are used when present. |
+| Memory | 8 GB or more. Built-in graphics borrow part of the RAM, so on an 8 GB PC with an integrated GPU expect to have little to spare (see [Memory](#memory)). |
 | Firmware | 64-bit UEFI with Secure Boot off. |
-| GPU | NVIDIA GTX 16 / RTX 20 to 50 series, or Intel graphics from Skylake on (experimental, above). |
-| Disk | NVMe, or SATA in AHCI mode. 60 GB or more for macOS. |
-| USB stick | 8 GB for the Online installer, 32 GB for the Offline installer. |
+| GPU | NVIDIA GTX 16 / RTX 20 to 50 series, or Intel graphics from Skylake on (experimental, above). AMD is experimental. |
+| Disk | NVMe, or SATA in AHCI mode. 60 GB or more of unallocated space for macOS. |
+| USB stick | 8 GB or more. |
 
-The Ethernet, USB and input lists are unchanged from Stela; see its README.
+The Ethernet, USB, Wi-Fi and input lists are Stambha's; see its README.
 
 ## Memory
 
@@ -58,23 +61,40 @@ The firmware's memory map, the MMIO hole below 4 GB, the memory reserved for
 the integrated GPU (DVMT in the BIOS) and Stela's own files come out of the
 installed RAM first. The check counts only what is left.
 
-On an 8 GB PC with an integrated GPU that is about 6.5 GiB. The least free RAM
-that boots, found by running the real sizing code:
-
-| Cores | Least free | Stock Stela | UnixWrap NextGen |
-|---|---|---|---|
-| 4 | 6.25 GiB | boots | boots |
-| 6 | 6.56 GiB | refused | boots |
-| 8 | 6.69 GiB | refused | boots |
+0.6.7 plans this itself: the guest keeps its 3 GiB floor where the host has it
+and goes down to 2.75 GiB (`GUEST_LEAST`) on a host that would otherwise be
+refused or would leave an integrated GPU starved; the engine heap beside an
+integrated GPU and the GPU's share are one pool, and the share is capped at
+6 GiB on large hosts. UnixWrap NextGen's own earlier `GUEST_MINIMUM` change did
+the same job for 8 GB PCs and is replaced by it.
 
 macOS pages more on 8 GB. You can also give memory back in the BIOS: set
 "DVMT Pre-Allocated" (iGPU memory) to 32M or 64M and turn off unused onboard
 devices.
 
+## Boot picker and verbose screen
+
+Both read `\EFI\stela\canopy.cfg` on the USB's EFI partition:
+
+```text
+root=\EFI\stela\Resources
+theme=Acidanthera\GoldenGate
+verbose=1
+```
+
+- **Picker.** `sh install-theme.sh <OpenCore Resources folder> [USB EFI mount] [theme]`
+  copies an OpenCore theme (and its font) to the stick. Left and Right move
+  along the OpenCanopy row; Up and Down, Enter, the entry keys and `W` (Wi-Fi
+  page) work as before. With no theme installed the picker is the plain list.
+- **Verbose.** `verbose=1` (default): Stela's steps until macOS prints, then
+  macOS's console full screen. `verbose=stela`: Stela's steps always, with
+  macOS's lines under the running step. `verbose=0`: Stambha's own screen.
+  `verbose=all` (diagnostics builds): every log line goes to the screen.
+
 ## Build
 
 You need [Rust](https://rustup.rs) (the toolchain pinned in
-`rust-toolchain.toml`), git, Python 3.10 or newer, and LLVM 21, 22 or 23 with
+`rust-toolchain.toml`), git, Python 3.10 or newer, and LLVM 21 to 23 with
 Clang, LLD and libclang.
 
 ```sh
@@ -86,12 +106,6 @@ cargo xtask boot build       # not --release: only this build includes the Intel
 
 The Intel port is left out of `--release` builds by design. The first build
 fetches and compiles Linux, Mesa and LLVM and takes a long time.
-
-To apply the RAM change to another copy of the source:
-
-```sh
-git apply lower-ram-floor.patch
-```
 
 ## Install and update
 
@@ -129,7 +143,10 @@ contains it is distributed under GPL-2.0-only.
 
 - [Stela](https://github.com/tylertms/Stela) by tylertms: the translator, the
   Apple-silicon model and the boot program.
-- Stambha by garvitsurana271: the 0.6.x line and the experimental Intel and
-  AMD graphics work UnixWrap NextGen is built from.
+- [Stambha](https://github.com/garvitsurana271/stambha) by garvitsurana271:
+  the 0.6.x line (this build is 0.6.7 beta 1) with the experimental Intel and
+  AMD graphics, macOS Wi-Fi, sound and Bluetooth work.
+- The boot picker follows OpenCorePkg's OpenCanopy (BSD-3-Clause, Download-Fritz
+  and Acidanthera).
 - The Linux kernel's i915 and xe drivers and Mesa's ANV, which are unchanged
   here.

@@ -89,6 +89,9 @@ const MANAGEMENT_TID: u8 = 15;
 /// switching, Multiple BSSID, operating mode notifications and the largest
 /// count of MSDUs in an A-MSDU.
 const EXTENDED_CAPABILITIES: [u8; 9] = [4, 0, 0x40, 0, 0, 0, 0, 0xc0, 1];
+/// The same without Multiple BSSID, which iwlmvm gives a radio with HE alone
+/// (`SUPPORTS_MULTI_BSSID`).
+const EXTENDED_CAPABILITIES_WITHOUT_HE: [u8; 9] = [4, 0, 0, 0, 0, 0, 0, 0xc0, 1];
 /// `IWL_MVM_MISSED_BEACONS_THRESHOLD_LONG`.
 const MISSED_BEACONS: u32 = 19;
 /// `IWL_MVM_MISSED_BEACONS_SINCE_RX_THOLD`.
@@ -287,6 +290,8 @@ pub(super) struct Client {
     held: [VecDeque<Held>; 16],
     /// TIDs with an added or requested queue.
     requested: u16,
+    /// TIDs whose queue takes frames.
+    flowing: u16,
     session: Session,
     /// A management exchange's frame awaits its TX response.
     exchange: bool,
@@ -320,6 +325,8 @@ pub(super) struct Client {
     /// The way down finished: the keeper retires the peer.
     left: bool,
     reported: Vec<&'static str>,
+    /// The channel lines [`Client::note_channels`] gave, each once a boot.
+    noted_channels: Vec<String>,
     /// When the rules' last change comes to bear on the links.
     grace_ends: Option<u64>,
     bluetooth: coexistence::Bluetooth,
@@ -347,6 +354,7 @@ impl Client {
             fifos: None,
             held: core::array::from_fn(|_| VecDeque::new()),
             requested: 1 << MANAGEMENT_TID,
+            flowing: 0,
             session: Session::Off,
             exchange: false,
             admitted: None,
@@ -370,8 +378,38 @@ impl Client {
             leaving: false,
             left: false,
             reported: Vec::new(),
+            noted_channels: Vec::new(),
             grace_ends: None,
             bluetooth: coexistence::Bluetooth::default(),
+        }
+    }
+
+    /// Name, once a scan stage starts, the channels the card's answer gives
+    /// on each band and that answer; and, when it gives none, that the scans
+    /// listen on the world channels instead.
+    pub(super) fn note_channels(&mut self, answer: Option<String>, world: bool) {
+        let count = |band| {
+            self.channels
+                .iter()
+                .filter(|(channel, _)| channel.band == band)
+                .count()
+        };
+        let mut line = format!(
+            "iwlwifi: scan channels 2.4/5/6 GHz={}/{}/{} ({})",
+            count(Band::Ghz2),
+            count(Band::Ghz5),
+            count(Band::Ghz6),
+            answer.as_deref().unwrap_or("no country step"),
+        );
+        if world {
+            line.push_str(
+                "; no channel allowed by the card's answer: scanning world channels passively \
+                 (2.4 GHz 1-11, 5 GHz 36-48)",
+            );
+        }
+        if !self.noted_channels.contains(&line) {
+            self.noted_channels.push(line.clone());
+            self.events.push_back(keeper::Event::Notice(line));
         }
     }
 
@@ -406,6 +444,17 @@ impl Client {
         self.leaving = false;
     }
 
+    /// Whether `ethernet` waits for the next service, as a frame behind
+    /// `ieee80211_stop_queue` does: its TID's queue takes frames, but holds
+    /// [`MAX_HELD`] before it. A TID without a queue yet drops its oldest.
+    fn backed_up(&self, ethernet: &[u8]) -> bool {
+        let Some(context) = &self.context else {
+            return false;
+        };
+        let tid = data::data_tid(context, None, None, ethernet).unwrap_or(MANAGEMENT_TID);
+        self.flowing & 1 << tid != 0 && self.held[usize::from(tid)].len() >= MAX_HELD
+    }
+
     fn reset(&mut self) {
         self.steps.clear();
         self.outbox.clear();
@@ -414,6 +463,7 @@ impl Client {
         self.amsdu = (0, 0);
         self.held.iter_mut().for_each(VecDeque::clear);
         self.requested = 1 << MANAGEMENT_TID;
+        self.flowing = 0;
         self.session = Session::Off;
         self.exchange = false;
         self.admitted = None;
@@ -1567,6 +1617,7 @@ impl<Q: BootIo, B: BiosIo> Wifi<Q, B> {
             if !queue.has_queue(tid) {
                 continue;
             }
+            self.client.flowing |= 1 << tid;
             while self.client.waiting.is_none() && queue.space(tid) != 0 {
                 let Some(held) = self.client.held[usize::from(tid)].pop_front() else {
                     break;
@@ -1768,6 +1819,36 @@ impl<Q: BootIo, B: BiosIo> Wifi<Q, B> {
         Ok(identity)
     }
 
+    /// `iwl_mvm_mld_vif_cfg_changed_station` once the association is over: the
+    /// MAC is no longer associated and the smart FIFO is off, both before the
+    /// AP's station goes. Firmware 77 of an AX201 asserts (0x20002b00) at the
+    /// next power command of a MAC left associated without its station.
+    fn disassociation(&self, queue: &mut Queue<Q, B>) -> Vec<(command::Id, Vec<u8>)> {
+        let Some(context) = &self.client.context else {
+            return Vec::new();
+        };
+        let firmware = queue.firmware();
+        let negotiated = context.negotiated();
+        let mac = MacState {
+            address: self.address,
+            he: negotiated.he.is_some(),
+            eht: negotiated.eht.is_some(),
+            aid: None,
+            high_priority: false,
+            emlsr: None,
+            protected_twt: protected_twt(firmware, context),
+        };
+        let version = version_of(firmware, commands::MAC_CONFIG);
+        let mut steps = alloc::vec![(commands::MAC_CONFIG, commands::mac_config(version, mac))];
+        if !firmware.supports_api(SMART_FIFO_OFFLOAD) {
+            steps.push((
+                commands::SMART_FIFO,
+                crate::wifi::intel::radio::smart_fifo_off(),
+            ));
+        }
+        steps
+    }
+
     /// The chain's way down, once its last commands finished.
     #[expect(
         clippy::result_large_err,
@@ -1845,7 +1926,10 @@ impl<Q: BootIo, B: BiosIo> Wifi<Q, B> {
             self.run_steps(queue)?;
             return Ok(false);
         }
-        queue.begin_remove_station().map_err(Error::Queue)?;
+        let disassociation = self.disassociation(queue);
+        queue
+            .begin_remove_station(disassociation)
+            .map_err(Error::Queue)?;
         Ok(true)
     }
 
@@ -1990,7 +2074,7 @@ struct Device {
 /// them.
 fn capability_elements(band: Band, device: Device, widest: phy::Width) -> Vec<u8> {
     let mut elements = probe_elements(band, device, widest);
-    if device.family == Family::Ax200 {
+    if device.family == Family::Ax200 && device.radio != Rf::Jf {
         // `iwl_vendor_caps`: Intel's capabilities, with improved HE feedback.
         elements.extend_from_slice(&[221, 6, 0x00, 0x17, 0x35, 8, 1, 0]);
     }
@@ -2053,7 +2137,14 @@ fn probe_elements(band: Band, device: Device, widest: phy::Width) -> Vec<u8> {
     if band != Band::Ghz6 {
         element(45, &ht);
     }
-    element(127, &EXTENDED_CAPABILITIES);
+    element(
+        127,
+        if radio == Rf::Jf {
+            &EXTENDED_CAPABILITIES_WITHOUT_HE
+        } else {
+            &EXTENDED_CAPABILITIES
+        },
+    );
     if band == Band::Ghz5 {
         let mut vht = [0; 12];
         let capability: u32 = 2 // 11454-byte MPDUs
@@ -2073,14 +2164,18 @@ fn probe_elements(band: Band, device: Device, widest: phy::Width) -> Vec<u8> {
         vht[8..10].copy_from_slice(&map.to_le_bytes());
         element(191, &vht);
     }
-    elements.extend(he::capability(
-        band,
-        family,
-        radio,
-        two_streams,
-        wide,
-        eht.is_some(),
-    ));
+    // `iwl_init_sbands` gives HE to a band where NVM has `sku_cap_11ax_enable`;
+    // no radio before HR has it.
+    if radio != Rf::Jf {
+        elements.extend(he::capability(
+            band,
+            family,
+            radio,
+            two_streams,
+            wide,
+            eht.is_some(),
+        ));
+    }
     if band == Band::Ghz6 {
         elements.extend(he::six_ghz_capability(tx, rx));
     }
@@ -2110,7 +2205,8 @@ impl<Q: BootIo, B: BiosIo> Wifi<Q, B> {
     }
 
     /// The widest channel `band` offers this device. 320 MHz is EHT's, and
-    /// 6 GHz's alone.
+    /// 6 GHz's alone. A product with `bw_limit` 80 has no 160 MHz whatever the
+    /// channels' flags say.
     fn widest(&self, band: Band) -> phy::Width {
         let open = |closed: u32| {
             self.client
@@ -2119,7 +2215,7 @@ impl<Q: BootIo, B: BiosIo> Wifi<Q, B> {
                 .any(|(channel, flags)| channel.band == band && flags & closed == 0)
         };
         let eht = self.eht.is_some_and(EhtLimits::reaches_320);
-        if !open(NO_160MHZ) {
+        if self.restart.profile.stops_at_80() || !open(NO_160MHZ) {
             phy::Width::Mhz80
         } else if eht && band == Band::Ghz6 && open(NO_160MHZ | NO_320MHZ) {
             phy::Width::Mhz320
@@ -2192,6 +2288,9 @@ impl<Q: BootIo, B: BiosIo> Link for Wifi<Q, B> {
         if !self.client.port_open {
             return Err(LinkError::NoCarrier);
         }
+        if self.client.backed_up(frame) {
+            return Err(LinkError::Busy);
+        }
         self.send(frame, TxClass::Data)
             .map_err(|error| match error {
                 Error::Pci(error) | Error::Boot(boot::Error::Pci(error)) => LinkError::Pci(error),
@@ -2213,13 +2312,17 @@ impl<Q: BootIo, B: BiosIo> Link for Wifi<Q, B> {
             return None;
         }
         Some(format!(
-            "iwlwifi phase={:?} stage={} error={:?} restarts={} port_open={} observed={}",
+            "iwlwifi phase={:?} stage={} error={:?} restarts={} port_open={} observed={} \
+             first_poll_ms={} stop_refused=[{}] first_failure={}",
             self.phase(),
             self.stage.name(),
             self.error,
             self.restart.attempts.count,
             self.client.port_open,
             self.client.observed.len(),
+            self.first_poll_ms.unwrap_or(0),
+            self.stop_refused.as_deref().unwrap_or("none"),
+            self.first_failure.as_deref().unwrap_or("none"),
         ))
     }
 }
@@ -2239,6 +2342,11 @@ impl<Q: BootIo, B: BiosIo> Radio for Wifi<Q, B> {
     }
 
     fn service(&mut self) -> Result<(), Error> {
+        if self.first_poll_ms.is_none() {
+            let waited = self.clock.now_us().saturating_sub(self.attached_us);
+            self.first_poll_ms = Some(waited / 1000);
+        }
+        let stage = self.stage.name();
         if self.error.is_none() && self.died() {
             let log = self.tables.read(&self.restart.io, self.family);
             self.error = Some(Error::FirmwareDied(log));
@@ -2259,6 +2367,7 @@ impl<Q: BootIo, B: BiosIo> Radio for Wifi<Q, B> {
         // A terminal firmware/transport failure revokes the controlled port
         // even when stop or reset refuses and the original owner stays held.
         self.client.port_open = false;
+        self.keep_first_failure(stage, &error);
         let restarted = self.restart();
         if self.reported && !restarted {
             return Ok(());

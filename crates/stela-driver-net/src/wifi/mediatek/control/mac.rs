@@ -27,9 +27,19 @@ impl<I: BarIo> Control<I> {
         self.guard(false)?;
         let result = async {
             if self.registers.chip() != Chip::Mt7925 {
+                // The normal-mode write, then the readback the donor never
+                // makes. A register block this function does not decode reads
+                // all ones both before and after the write, and that is not a
+                // dead function: BOOT 0.6.5-custom-1 (2026-12-09) answered
+                // `MT_CONN_ON_LPCTL` and `MT_HW_CHIPID` through the remap
+                // window a moment earlier and then reported
+                // `Unavailable { address: 4321852 }` here. All ones is
+                // therefore "not observable" and the bring-up goes on; any
+                // other value but 0 is still the fault it was.
+                let before = self.registers.read32(0x41f23c)?;
                 self.registers.write32(0x41f23c, 0)?;
-                let actual = self.read_control(0x41f23c)?;
-                if actual != 0 {
+                let actual = self.registers.read32(0x41f23c)?;
+                if actual != 0 && !(actual == u32::MAX && before == u32::MAX) {
                     return Err(Error::Readback {
                         address: 0x41f23c,
                         mask: u32::MAX,
@@ -231,12 +241,13 @@ impl<I: BarIo> Control<I> {
     pub(in crate::wifi::mediatek) fn clear_unused_queues(&mut self) -> Result<u8, Error> {
         self.guard(true)?;
         let result = (|| {
-            let c3 = self.chip() == Chip::Mt7925;
+            let chip = self.chip();
+            let wm = chip.mcu_wm_queue();
             let tx = (0..=17)
-                .filter(|&qid| qid != 0 && qid != 16 && qid != if c3 { 15 } else { 17 })
+                .filter(|&qid| qid != 0 && qid != 16 && qid != wm)
                 .map(tx_ring);
             let rx = (0..=5)
-                .filter(|&qid| qid != 0 && qid != 2 && (c3 || qid != 4))
+                .filter(|&qid| qid != 0 && qid != 2 && (!chip.has_mcu_wa() || qid != 4))
                 .map(rx_ring);
             let mut cleared = 0;
             for ring in tx.chain(rx) {
